@@ -34,14 +34,20 @@ typedef struct {
     int s;                           /* scale */
     u32 *color;                      /* w*s x h*s, 0xAARRGGBB */
     u16 *depth;
-    int dirty_vram;                  /* the copy is newer than VRAM */
+    int dirty_vram;                  /* unused: drawing writes through to VRAM */
     u64 last_used;
+    u64 vhash;                       /* VRAM contents as last seen or written by the GE */
+    u64 checked, touched;            /* list run in which it was last checked / drawn to */
 } Target;
 
 #define MAX_TARGETS 24
 static Target g_rt[MAX_TARGETS];
 static Target *g_cur_rt;
 static u64 g_frame;
+int g_ge_dump;
+static u64 g_frame_dummy;
+static u64 g_prims, g_lists_run;
+static u64 g_list_serial = 1;        /* counts display-list runs */
 u32 g_ge_fb, g_ge_fb_stride;
 
 static int bpp_of_fb(int fmt) { return fmt == 3 ? 4 : 2; }
@@ -72,17 +78,19 @@ static u32 argb_to_fb(u32 c, int fmt)
 static u32 target_bytes(Target *t) { return (u32)(t->stride * t->h * bpp_of_fb(t->fmt)); }
 
 /* Shrink the high-resolution copy into VRAM (each VRAM pixel takes the centre sample). */
-static void target_to_vram(Target *t)
+/* Drawing writes every pixel through to VRAM as it goes (the centre sample of each
+   high-resolution block), so VRAM always holds what the PSP would have, and the copy is
+   never flushed over memory the game itself wrote in the meantime. The game uses VRAM as
+   scratch space while loading levels, so a flush of a stale copy corrupts its data. */
+static void target_to_vram(Target *t) { (void)t; }
+
+static u64 vram_hash(Target *t)
 {
-    if (!t->dirty_vram) return;
-    int s = t->s, W = t->w * s, bpp = bpp_of_fb(t->fmt);
-    for (int y = 0; y < t->h; y++)
-        for (int x = 0; x < t->w; x++) {
-            u32 col = t->color[(y * s + s / 2) * W + x * s + s / 2];
-            u32 a = t->addr + (u32)((y * t->stride + x) * bpp);
-            if (bpp == 4) SW(a, argb_to_fb(col, 3)); else SH(a, argb_to_fb(col, t->fmt));
-        }
-    t->dirty_vram = 0;
+    const u8 *p = PTR(t->addr);
+    size_t n = target_bytes(t) & ~7u;
+    u64 h = 0x9E3779B97F4A7C15ull;
+    for (size_t i = 0; i < n; i += 8) { u64 x; memcpy(&x, p + i, 8); h = (h ^ x) * 0x100000001B3ull; h ^= h >> 31; }
+    return h;
 }
 
 /* Load VRAM into the copy (after the game or a block transfer wrote VRAM itself). */
@@ -96,6 +104,13 @@ static void vram_to_target(Target *t)
             for (int yy = 0; yy < s; yy++)
                 for (int xx = 0; xx < s; xx++) t->color[(y * s + yy) * W + x * s + xx] = col;
         }
+    t->vhash = vram_hash(t);
+}
+
+/* If the game changed this target's VRAM since the GE last saw it, take the game's version. */
+static void target_check(Target *t)
+{
+    if (vram_hash(t) != t->vhash) vram_to_target(t);
 }
 
 static Target *find_target(u32 addr)
@@ -149,11 +164,34 @@ static Target *get_target(u32 addr, int stride, int fmt)
     return t;
 }
 
+/* Test runs: save every render target's high-resolution copy as a BMP. */
+void ge_dump_targets(void)
+{
+    for (int i = 0; i < MAX_TARGETS; i++) {
+        Target *t = &g_rt[i];
+        if (!t->color) continue;
+        char name[64];
+        snprintf(name, sizeof name, "native_rt_%08X_f%d.bmp", t->addr, t->fmt);
+        FILE *f = fopen(name, "wb");
+        if (!f) continue;
+        int w = t->w * t->s, h = t->h * t->s;
+        u32 size = 54 + (u32)w * h * 4;
+        u8 hdr[54] = {'B', 'M'};
+        memcpy(hdr + 2, &size, 4); hdr[10] = 54; hdr[14] = 40;
+        memcpy(hdr + 18, &w, 4); s32 nh = -h; memcpy(hdr + 22, &nh, 4);
+        hdr[26] = 1; hdr[28] = 32;
+        fwrite(hdr, 1, 54, f);
+        for (int k = 0; k < w * h; k++) { u32 px = t->color[k] | 0xFF000000u; fwrite(&px, 4, 1, f); }
+        fclose(f);
+    }
+}
+
 /* For the screen: the high-resolution copy if there is one. */
 int ge_display_image(u32 addr, int stride, int fmt, u32 **pixels, int *w, int *h)
 {
     Target *t = find_target(addr);
     if (!t || t->stride != stride) return 0;
+    target_check(t);                      /* the game may have drawn this frame itself */
     *pixels = t->color; *w = t->w * t->s; *h = t->h * t->s;
     return 1;
 }
@@ -616,6 +654,16 @@ static void stencil_op(int op, u32 *px)
     *px = (*px & 0xFFFFFF) | (st << 24);
 }
 
+/* Write a pixel through to VRAM when it is the centre sample of its high-resolution block. */
+static inline void write_through(int x, int y, u32 col)
+{
+    Target *t = R.t;
+    int s = t->s, h = s >> 1;
+    if (x % s != h || y % s != h) return;
+    u32 a = t->addr + (u32)(((y / s) * t->stride + x / s) * bpp_of_fb(t->fmt));
+    if (t->fmt == 3) SW(a, argb_to_fb(col, 3)); else SH(a, (u16)argb_to_fb(col, t->fmt));
+}
+
 static void shade_pixel(int x, int y, float z, float r, float g, float b, float a, float u, float v, float fog)
 {
     Target *t = R.t;
@@ -630,6 +678,7 @@ static void shade_pixel(int x, int y, float z, float r, float g, float b, float 
         if (!(R.clear_bits & 1)) keep |= 0x00FFFFFF;
         if (!(R.clear_bits & 2)) keep |= 0xFF000000;
         *px = (*px & keep) | (col & ~keep);
+        write_through(x, y, *px);
         if (R.clear_bits & 4) *dp = zi;
         return;
     }
@@ -659,9 +708,9 @@ static void shade_pixel(int x, int y, float z, float r, float g, float b, float 
     if (R.atest_on && !atest(R.afunc, c[3] & R.amask, R.aref & R.amask)) return;
     if (R.stencil_on) {
         int st = (int)(*px >> 24) & R.smask, ref = R.sref & R.smask;
-        if (!atest(R.sfunc, ref, st)) { stencil_op(R.sfail, px); return; }
+        if (!atest(R.sfunc, ref, st)) { stencil_op(R.sfail, px); write_through(x, y, *px); return; }
     }
-    if (R.ztest_on && !ztest(R.zfunc, zi, *dp)) { if (R.stencil_on) stencil_op(R.szfail, px); return; }
+    if (R.ztest_on && !ztest(R.zfunc, zi, *dp)) { if (R.stencil_on) { stencil_op(R.szfail, px); write_through(x, y, *px); } return; }
     if (R.stencil_on) stencil_op(R.szpass, px);
     u32 dst = *px;
     int d[4] = {(int)((dst >> 16) & 255), (int)((dst >> 8) & 255), (int)(dst & 255), (int)(dst >> 24)};
@@ -688,6 +737,7 @@ static void shade_pixel(int x, int y, float z, float r, float g, float b, float 
     else out |= (u32)c[3] << 24;
     keep |= R.stencil_on ? 0xFF000000u : R.amaskw;
     *px = (out & ~keep) | (dst & keep);
+    write_through(x, y, *px);
     if (R.ztest_on && R.zwrite) *dp = zi;
 }
 
@@ -805,7 +855,8 @@ static void setup_raster(void)
     int fmt = cmd[0xD2] & 3;
     R.t = get_target(0x04000000u | (fbp & 0x1FFFFF), stride, fmt);
     R.s = R.t->s;
-    R.t->dirty_vram = 1;
+    if (R.t->checked != g_list_serial) { R.t->checked = g_list_serial; target_check(R.t); }
+    R.t->touched = g_list_serial;
     g_cur_rt = R.t;
     R.clear = cmd[0xD3] & 1;
     R.clear_bits = (cmd[0xD3] >> 8) & 7;
@@ -844,13 +895,13 @@ static void setup_raster(void)
 static void do_prim(u32 data)
 {
     int type = (data >> 16) & 7, count = data & 0xFFFF;
+    g_prims++;
     if (!count) return;
     u32 vt = cmd[0x12];
     VFmt f = vfmt_decode(vt);
     int idxfmt = (vt >> 11) & 3;
     int through = f.through;
     setup_raster();
-    if (R.clear) through = through;            /* clear-mode sprites are usually in through mode */
     static Vtx vb[65536];
     int stride = f.size * (f.nm > 1 ? f.nm : 1);
     for (int i = 0; i < count; i++) {
@@ -859,6 +910,29 @@ static void do_prim(u32 data)
         else if (idxfmt == 2) idx = LHU(iaddr + 2 * i);
         else if (idxfmt == 3) idx = LW(iaddr + 4 * i);
         read_vertex(&f, vaddr + idx * (u32)stride, &vb[i], NULL);
+    }
+    if (g_ge_dump && g_frame >= (u64)g_ge_dump && g_frame < (u64)g_ge_dump + 60) {   /* --gedump FRAME: log draws of 4 frames */
+        rt_log("prim type %d n %d vt %06X through %d tex %d %dx%d fmt %d clear %d | fb %08X/%d/%d tex %08X/%d blend %d %X | vp %.1f %.1f c %.1f %.1f off %.2f %.2f",
+               type, count, vt, through, R.tex_on, R.tex_w, R.tex_h, cmd[0xC3] & 15, R.clear,
+               R.t->addr, R.t->stride, R.t->fmt, (cmd[0xA0] & 0xFFFFF0) | ((cmd[0xA8] << 8) & 0x0F000000u), cmd[0xA8] & 0x7FF,
+               R.blend_on, cmd[0xDF],
+               f24(cmd[0x42]), f24(cmd[0x43]), f24(cmd[0x45]), f24(cmd[0x46]),
+               (cmd[0x4C] & 0xFFFF) / 16.0, (cmd[0x4D] & 0xFFFF) / 16.0);
+        if (!through && type == 6) {
+            const float *q = (const float *)PTR(vaddr + (u32)f.po);
+            if (f.pfmt == 3 && !idxfmt) rt_log("   raw pos v0 %.3f %.3f %.3f  v1 %.3f %.3f %.3f",
+                q[0], q[1], q[2], ((const float *)((const u8 *)q + stride))[0], ((const float *)((const u8 *)q + stride))[1], ((const float *)((const u8 *)q + stride))[2]);
+            rt_log("   world %.4f %.4f %.4f | %.4f %.4f %.4f | %.4f %.4f %.4f | %.4f %.4f %.4f", worldm[0], worldm[1], worldm[2], worldm[3], worldm[4], worldm[5], worldm[6], worldm[7], worldm[8], worldm[9], worldm[10], worldm[11]);
+            rt_log("   view  %.4f %.4f %.4f | %.4f %.4f %.4f | %.4f %.4f %.4f | %.4f %.4f %.4f", viewm[0], viewm[1], viewm[2], viewm[3], viewm[4], viewm[5], viewm[6], viewm[7], viewm[8], viewm[9], viewm[10], viewm[11]);
+            rt_log("   proj  %.5f %.5f %.5f %.5f | %.5f %.5f %.5f %.5f | %.5f %.5f %.5f %.5f | %.5f %.5f %.5f %.5f", projm[0], projm[1], projm[2], projm[3], projm[4], projm[5], projm[6], projm[7], projm[8], projm[9], projm[10], projm[11], projm[12], projm[13], projm[14], projm[15]);
+        }
+        for (int i = 0; i < count && i < 2; i++) {
+            Vtx v = vb[i];
+            float sx = v.x, sy = v.y;
+            if (!through && v.w != 0) { sx = v.x / v.w; sy = v.y / v.w; }
+            rt_log("   v%d pos %.3f %.3f %.3f w %.3f (ndc %.3f %.3f) uv %.3f %.3f col %.0f %.0f %.0f %.0f",
+                   i, v.x, v.y, v.z, v.w, sx, sy, v.u, v.v, v.r, v.g, v.b, v.a);
+        }
     }
     if (idxfmt) iaddr += (u32)count * (idxfmt == 1 ? 1 : idxfmt == 2 ? 2 : 4);
     else vaddr += (u32)count * (u32)stride;
@@ -912,8 +986,19 @@ static void ge_interrupt(u32 func, u32 a0, u32 a1)
     guest_call(&g_intr_cpu, func, a0, a1, 0, 0);
 }
 
+static void run_list_inner(GeList *L);
+
 static void run_list(GeList *L)
 {
+    g_list_serial++;
+    run_list_inner(L);
+    for (int i = 0; i < MAX_TARGETS; i++)
+        if (g_rt[i].color && g_rt[i].touched == g_list_serial) g_rt[i].vhash = vram_hash(&g_rt[i]);
+}
+
+static void run_list_inner(GeList *L)
+{
+    g_lists_run++;
     L->state = L_RUNNING;
     for (int guard = 0; guard < 4000000; guard++) {
         if (L->stall && (L->pc & ADDR_MASK) == (L->stall & ADDR_MASK)) { L->state = L_STALLED; return; }
@@ -975,8 +1060,11 @@ static void run_list(GeList *L)
     L->state = L_DONE;
 }
 
+int ge_dumping(void) { return g_ge_dump && g_frame >= (u64)g_ge_dump && g_frame < (u64)g_ge_dump + 60; }
+
 u32 ge_enqueue(u32 list, u32 stall, int cbid, u32 arg, int head)
 {
+    if (ge_dumping()) rt_log("list %08X stall %08X", list, stall);
     GeList *L = &g_lists[g_next_id & 63];
     memset(L, 0, sizeof *L);
     L->id = g_next_id++;
@@ -1001,7 +1089,7 @@ int ge_list_state(u32 id)
     return L->id == id ? L->state : L_DONE;
 }
 
-void ge_run_pending(void) { g_frame++; }
+void ge_run_pending(void) { g_frame++; if (g_ge_dump && g_frame % 300 == 0) rt_log("GE: frame %llu, %llu draws, %llu lists so far", (unsigned long long)g_frame, (unsigned long long)g_prims, (unsigned long long)g_lists_run); }
 
 void ge_init(void)
 {

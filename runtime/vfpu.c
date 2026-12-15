@@ -415,10 +415,13 @@ void vf_exec(CPU *c, u32 op)
             read_mtx(c, vs, ins, m1);
             int hom = n < ins;
             read_vec(c, vt, n, t, 1);
+            /* Like vmmul, the matrix operand is used transposed: d[i] = dot(matrix column i, t),
+               where m1[i*4 + e] is column i, row e. (Games load a row-major matrix with lv.q
+               into C000..C030 and pass E000, so the translation in floats 12..14 reaches x,y,z.) */
             for (int i = 0; i < ins; i++) {
                 float sum = 0;
-                for (int e = 0; e < (hom ? ins - 1 : ins); e++) sum += m1[e * 4 + i] * t[e];
-                if (hom) sum += m1[(ins - 1) * 4 + i];
+                for (int e = 0; e < (hom ? ins - 1 : ins); e++) sum += m1[i * 4 + e] * t[e];
+                if (hom) sum += m1[i * 4 + ins - 1];
                 d[i] = sum;
             }
             write_vec(c, vd, ins, d);

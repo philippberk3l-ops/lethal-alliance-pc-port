@@ -208,9 +208,74 @@ static const char *where(u8 *a)
     return buf;
 }
 
+/* Debug watchpoints: guard pages on guest memory, re-armed after each access by single-stepping.
+   Each write into a watched range is logged with the writer and the value it stored. */
+#define MAX_WATCH 4
+static volatile u32 g_watch_at[MAX_WATCH], g_watch_len[MAX_WATCH];
+static volatile int g_nwatch;
+static volatile LONG g_watch_hits;
+static volatile u32 g_watch_pending;               /* address of the write being stepped over */
+static char g_watch_who[400];
+static u32 g_watch_ra;
+
+static void watch_arm(void)
+{
+    DWORD old;
+    for (int i = 0; i < g_nwatch; i++)
+        for (u32 p = g_watch_at[i] & ~0xFFFu; p < g_watch_at[i] + g_watch_len[i]; p += 0x1000)
+            VirtualProtect(MEM + p, 4096, PAGE_READWRITE | PAGE_GUARD, &old);
+}
+
+void debug_watch_range(u32 guest, u32 len)
+{
+    if (g_nwatch >= MAX_WATCH) return;
+    g_watch_at[g_nwatch] = guest & 0x1FFFFFFFu; g_watch_len[g_nwatch] = len; g_nwatch++;
+    watch_arm();
+    rt_log("watch: guarding guest %08X..%08X", guest, guest + len);
+}
+
 static LONG WINAPI on_crash(EXCEPTION_POINTERS *e)
 {
     DWORD code = e->ExceptionRecord->ExceptionCode;
+    if (code == STATUS_GUARD_PAGE_VIOLATION && g_nwatch) {
+        u8 *at = (u8 *)e->ExceptionRecord->ExceptionInformation[1];
+        u32 ga = (u32)(at - MEM);
+        InterlockedIncrement(&g_watch_hits);
+        g_watch_pending = 0;
+        if (e->ExceptionRecord->ExceptionInformation[0] == 1)
+            for (int i = 0; i < g_nwatch; i++)
+                if (ga >= g_watch_at[i] && ga < g_watch_at[i] + g_watch_len[i]) {
+                    CPU *c = g_cur_safe();
+                    g_watch_pending = ga;
+                    g_watch_ra = c ? c->r[31] : 0;
+                    int k = snprintf(g_watch_who, sizeof g_watch_who, "%s <", where((u8 *)e->ExceptionRecord->ExceptionAddress));
+                    u8 **sp = (u8 **)e->ContextRecord->Rsp;
+                    MEMORY_BASIC_INFORMATION mbi;
+                    int lim = 0;
+                    if (VirtualQuery(sp, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT)
+                        lim = (int)(((u8 *)mbi.BaseAddress + mbi.RegionSize - (u8 *)sp) / sizeof(void *));
+                    if (lim > 400) lim = 400;
+                    for (int j = 0, shown = 0; j < lim && shown < 5 && k < (int)sizeof g_watch_who - 40; j++) {
+                        u8 *v = sp[j];
+                        if (v >= g_image_lo && v < g_image_hi) {
+                            const char *w = where(v);
+                            if (!strncmp(w, "game function ", 14)) { k += snprintf(g_watch_who + k, sizeof g_watch_who - k, " %.8s", w + 14); shown++; }
+                        }
+                    }
+                }
+        e->ContextRecord->EFlags |= 0x100;      /* step one instruction, then re-arm */
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (code == EXCEPTION_SINGLE_STEP && g_nwatch) {
+        if (g_watch_pending) {
+            u32 a = g_watch_pending & ~3u;
+            u32 v; memcpy(&v, MEM + a, 4); float f; memcpy(&f, &v, 4);
+            rt_log("watch: %08X = %08X (%g) by %s ra=%08X", a, v, f, g_watch_who, g_watch_ra);
+            g_watch_pending = 0;
+        }
+        watch_arm();
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION &&
         code != EXCEPTION_STACK_OVERFLOW && code != EXCEPTION_INT_DIVIDE_BY_ZERO)
         return EXCEPTION_CONTINUE_SEARCH;
@@ -290,6 +355,7 @@ static DWORD WINAPI quit_later(void *arg)
     rt_log("test time is up (%lu s)", *(DWORD *)arg);
     kernel_dump_threads();
     video_screenshot("native_shot.bmp");
+    { void ge_dump_targets(void); ge_dump_targets(); }
     TerminateProcess(GetCurrentProcess(), 0);   /* no orderly exit: game threads are still running */
     return 0;
 }
@@ -311,6 +377,8 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--mute")) g_set.volume = 0;
         if (!strcmp(argv[i], "--log")) g_set.log_hle = 1;
+        if (!strcmp(argv[i], "--watch") && i + 1 < argc) { void debug_watch_range(u32, u32); debug_watch_range((u32)strtoul(argv[i + 1], NULL, 16), 0x40); }
+        if (!strcmp(argv[i], "--gedump") && i + 1 < argc) { extern int g_ge_dump; g_ge_dump = atoi(argv[i + 1]); }
         if (!strcmp(argv[i], "--seconds") && i + 1 < argc) {
             g_quiet = 1;
             /* testing: close by itself after a while */
