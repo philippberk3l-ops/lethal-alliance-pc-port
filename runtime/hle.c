@@ -15,6 +15,17 @@ char g_set_args[256];
 Settings g_set = { 2, 0, 1, 0, 1, 80, 0 };
 static int g_language = 1, g_confirm_cross = 1;
 
+/* The options the disc's loader starts the game with: the start map, read from the disc
+   (-umd) through its file list (-ufl), and the language from native_settings.txt. */
+const char *default_game_args(void)
+{
+    static char buf[96];
+    static const char *lang[] = {"en", "en", "fr", "sp", "ge", "it"};
+    snprintf(buf, sizeof buf, "LvS00A1_Menu.unr  -umd  -lang %s  -ufl ",
+             g_language >= 1 && g_language <= 5 ? lang[g_language] : "en");
+    return buf;
+}
+
 /* ------------------------------------------------------------------ settings */
 
 void settings_load(void)

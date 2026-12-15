@@ -488,7 +488,8 @@ void kernel_init(const ModuleDesc *m, int argc, char **argv)
     char args[512];
     int n = snprintf(args, sizeof args, "disc0:/PSP_GAME/USRDIR/SYSTEM/STARWARS_PSP.PRX");
     n++;
-    const char *opts = g_set_args[0] ? g_set_args : "";
+    const char *default_game_args(void);
+    const char *opts = g_set_args[0] ? g_set_args : default_game_args();
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--args") && i + 1 < argc) opts = argv[i + 1];
     n += snprintf(args + n, sizeof args - n, "%s", opts) + 1;
