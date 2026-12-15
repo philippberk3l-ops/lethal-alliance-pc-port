@@ -64,7 +64,7 @@ class Iso:
                 self.files[p.upper()] = (elba, esz)
 
     def read(self, path):
-        lba, size = self.files[path.upper()]
+        lba, size = self.files["/" + path.replace("\\", "/").strip("/").upper()]
         self.f.seek(lba * 2048)
         return self.f.read(size)
 
@@ -691,8 +691,8 @@ def emit_function(tr, prefix, start, end, tables, stub_index, starts_set):
         if start <= t < end:
             return f"goto L_{t:08X};"
         if t in starts_set:
-            return f"TAILCALL({fname(prefix, t)}(c));"
-        return f"TAILCALL(dispatch_jump(c, 0x{t:08X}u));"
+            return f"TAILCALL({fname(prefix, t)}(c))"
+        return f"JUMP(0x{t:08X}u)"
 
     pc = start
     while pc < end:
@@ -711,6 +711,9 @@ def emit_function(tr, prefix, start, end, tables, stub_index, starts_set):
         if branch_info(pc + 4, elf.word(pc + 4)):
             ds = f"/* branch in delay slot at {pc + 4:08X} ignored */"
         ret_here = f"0x{pc + 8:08X}u"
+        # After a call: if the callee returned somewhere else (hand-written code that pops an
+        # older return address), unwind this C frame too, until the frame expecting it.
+        back = f"if (c->r[31] != {ret_here}) return;"
         body = []
         if kind == "jr":
             rs = (w >> 21) & 31
@@ -721,13 +724,14 @@ def emit_function(tr, prefix, start, end, tables, stub_index, starts_set):
                 if pc in tables:
                     cases = " ".join(f"case 0x{t:08X}u: {go(t)}" for t in sorted(set(tables[pc])))
                     body.append(f"  switch (t) {{ {cases} default: break; }}")
-                body.append("  TAILCALL(dispatch_jump(c, t)); }")
+                body.append("  JUMP(t) }")
         elif kind == "jalr":
             rs, rd = (w >> 21) & 31, (w >> 11) & 31
-            body.append(f"{{ u32 t = {R(rs)}; " + (f"c->r[{rd}] = {ret_here}; " if rd else "") + f"{ds} dispatch_call(c, t); }}")
+            body.append(f"{{ u32 t = {R(rs)}; " + (f"c->r[{rd}] = {ret_here}; " if rd else "") + f"{ds} dispatch_call(c, t); "
+                        + (f"{back} }}" if rd == 31 else "}"))
         elif kind == "j" and link:
             call = f"{fname(prefix, target)}(c);" if target in starts_set else f"dispatch_call(c, 0x{target:08X}u);"
-            body.append(f"c->r[31] = {ret_here}; {ds} {call}")
+            body.append(f"c->r[31] = {ret_here}; {ds} {call} {back}")
         elif kind == "j" or (kind == "b" and w >> 16 == 0x1000):   # j, or b (beq zero, zero)
             body.append(f"{ds} {go(target)}")
         else:
@@ -735,11 +739,11 @@ def emit_function(tr, prefix, start, end, tables, stub_index, starts_set):
             if link:
                 body.append(f"{{ int t = {cond}; c->r[31] = {ret_here}; ")
                 if likely:
-                    body.append(f"  if (t) {{ {ds} {fname(prefix, target)}(c); }} }}" if target in starts_set
-                                else f"  if (t) {{ {ds} dispatch_call(c, 0x{target:08X}u); }} }}")
+                    body.append(f"  if (t) {{ {ds} {fname(prefix, target)}(c); {back} }} }}" if target in starts_set
+                                else f"  if (t) {{ {ds} dispatch_call(c, 0x{target:08X}u); {back} }} }}")
                 else:
                     call = f"{fname(prefix, target)}(c);" if target in starts_set else f"dispatch_call(c, 0x{target:08X}u);"
-                    body.append(f"  {ds} if (t) {call} }}")
+                    body.append(f"  {ds} if (t) {{ {call} {back} }} }}")
             elif likely:
                 body.append(f"if ({cond}) {{ {ds} {go(target)} }}")
             else:
@@ -759,9 +763,9 @@ def emit_function(tr, prefix, start, end, tables, stub_index, starts_set):
         pc += 8
     # Falling off the end runs straight into the next function.
     if end in starts_set:
-        out.append(f"    TAILCALL({fname(prefix, end)}(c));")
+        out.append(f"    TAILCALL({fname(prefix, end)}(c))")
     else:
-        out.append(f"    TAILCALL(dispatch_jump(c, 0x{end:08X}u));")
+        out.append(f"    JUMP(0x{end:08X}u)")
     out.append("}")
     return out
 
