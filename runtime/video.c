@@ -6,6 +6,8 @@
 #include <stdlib.h>
 
 int ge_display_image(u32 addr, int stride, int fmt, u32 **pixels, int *w, int *h);
+int ge_present(u32 addr, int stride, HWND hwnd);
+int ge_snapshot(u32 **px, int *w, int *h, int *sw, int *sh);
 
 /* ------------------------------------------------------------------ window */
 
@@ -98,6 +100,8 @@ static int g_last_w, g_last_h, g_last_sw, g_last_sh;
 /* Save the last frame shown (its visible part) as a 32-bit BMP. */
 void video_screenshot(const char *path)
 {
+    { u32 *px; int w, h, sw, sh;
+      if (ge_snapshot(&px, &w, &h, &sw, &sh)) { g_last_px = px; g_last_w = w; g_last_h = h; g_last_sw = sw; g_last_sh = sh; } }
     if (!g_last_px) return;
     FILE *f = fopen(path, "wb");
     if (!f) return;
@@ -116,6 +120,7 @@ void video_present(u32 fb, int stride, int fmt)
 {
     u32 *px;
     int w, h;
+    if (ge_present(fb, stride, g_hwnd)) { g_last_px = NULL; video_pump(); return; }   /* Direct3D showed it */
     if (!ge_display_image(fb, stride, fmt, &px, &w, &h)) {
         /* the game drew this frame itself (videos, loading screens): show VRAM */
         int bpp = fmt == 3 ? 4 : 2;

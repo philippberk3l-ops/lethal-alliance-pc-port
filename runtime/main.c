@@ -439,7 +439,7 @@ static DWORD WINAPI quit_later(void *arg)
     profile_report();
     kernel_dump_threads();
     video_screenshot("native_shot.bmp");
-    { void ge_dump_targets(void); ge_dump_targets(); }
+    if (!g_set.renderer) { void ge_dump_targets(void); ge_dump_targets(); }   /* Direct3D: only the game thread may read its targets */
     TerminateProcess(GetCurrentProcess(), 0);   /* no orderly exit: game threads are still running */
     return 0;
 }

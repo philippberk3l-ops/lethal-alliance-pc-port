@@ -35,7 +35,7 @@ CFLAGS = ["-target", "x86_64-windows-gnu", "-march=x86_64_v3", "-O2", "-fwrapv",
           "-gline-tables-only", "-I", RUNTIME, "-Wno-everything"]
 RUNTIME_FLAGS = CFLAGS[:-1] + ["-Wall", "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable",
                                "-Wno-missing-braces"]
-LIBS = ["-lwinmm", "-lgdi32", "-luser32"]
+LIBS = ["-lwinmm", "-lgdi32", "-luser32", "-ld3d11", "-ld3dcompiler_47", "-ldxguid"]
 
 
 def find_iso():
@@ -118,7 +118,7 @@ def build(clean=False):
     t0 = time.time()
     print("1/3 Translating the game's code to C...")
     translate(iso)
-    headers = glob.glob(os.path.join(RUNTIME, "*.h"))
+    headers = glob.glob(os.path.join(RUNTIME, "*.h")) + glob.glob(os.path.join(RUNTIME, "*.inc"))
     jobs = []
     for src in sorted(glob.glob(os.path.join(RECOMP, "*.c"))):
         obj = os.path.join(BUILD, os.path.basename(src)[:-2] + ".o")

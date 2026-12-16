@@ -9,6 +9,7 @@
    copy (g_set.scale times the PSP's size) that is drawn into instead of VRAM.
    The screen shows that copy. When the game reads a framebuffer back (as a
    texture, or by copying it), the copy is first shrunk into VRAM. */
+#define COBJMACROS                    /* C helpers for Direct3D interfaces (ge_d3d.inc) */
 #include "kernel.h"
 #include <stdlib.h>
 #include <stdio.h>
@@ -41,6 +42,8 @@ typedef struct {
     u64 vhash;                       /* VRAM contents as last seen or written by the GE */
     u64 checked, touched;            /* list run in which it was last checked / drawn to */
     int queued;                      /* has draws waiting in the queue */
+    struct GdTarget *gd;             /* Direct3D copy (when drawing with Direct3D) */
+    int gpu_dirty;                   /* drawn in Direct3D since VRAM was last written */
 } Target;
 
 #define MAX_TARGETS 24
@@ -55,6 +58,14 @@ u32 g_ge_fb, g_ge_fb_stride;
 
 static void ge_flush(void);
 static void ge_flush_r(int why);
+/* Direct3D renderer (ge_d3d.inc) */
+static int g_gd;                          /* 1: drawing with Direct3D WARP */
+struct GdTarget; struct GdTex;
+static struct GdTarget *gd_target_new(int W, int H);
+static void gd_target_free(struct GdTarget *g);
+static void gd_target_upload(struct GdTarget *g, const u32 *px);
+static void gd_target_download(struct GdTarget *g, u32 *px);
+static void gd_tex_free(struct GdTex *t);
 static void *g_defer[4096];
 static int g_ndefer;
 static void defer_free(void *p) { if (!p) return; if (g_ndefer == 4096) ge_flush_r(6); g_defer[g_ndefer++] = p; }
@@ -91,7 +102,23 @@ static u32 target_bytes(Target *t) { return (u32)(t->stride * t->h * bpp_of_fb(t
    high-resolution block), so VRAM always holds what the PSP would have, and the copy is
    never flushed over memory the game itself wrote in the meantime. The game uses VRAM as
    scratch space while loading levels, so a flush of a stale copy corrupts its data. */
-static void target_to_vram(Target *t) { (void)t; }
+static u64 vram_hash(Target *t);
+/* With Direct3D, drawing stays in Direct3D: VRAM is written when something reads it. */
+static void target_to_vram(Target *t)
+{
+    if (!g_gd || !t->gd || !t->gpu_dirty) return;
+    ge_flush_r(13);
+    gd_target_download(t->gd, t->color);
+    int s = t->s, h = s >> 1, W = t->w * s, bpp = bpp_of_fb(t->fmt);
+    for (int y = 0; y < t->h; y++)
+        for (int x = 0; x < t->w; x++) {
+            u32 col = t->color[(y * s + h) * W + x * s + h];
+            u32 a = t->addr + (u32)((y * t->stride + x) * bpp);
+            if (bpp == 4) SW(a, argb_to_fb(col, 3)); else SH(a, (u16)argb_to_fb(col, t->fmt));
+        }
+    t->vhash = vram_hash(t);
+    t->gpu_dirty = 0;
+}
 
 static u64 vram_hash(Target *t)
 {
@@ -114,6 +141,7 @@ static void vram_to_target(Target *t)
                 for (int xx = 0; xx < s; xx++) t->color[(y * s + yy) * W + x * s + xx] = col;
         }
     t->vhash = vram_hash(t);
+    if (g_gd && t->gd) { gd_target_upload(t->gd, t->color); t->gpu_dirty = 0; }
 }
 
 /* If the game changed this target's VRAM since the GE last saw it, take the game's version. */
@@ -167,6 +195,7 @@ static Target *get_target(u32 addr, int stride, int fmt)
         if (!t) { t = old; target_to_vram(t); }
     }
     free(t->color); free(t->depth);
+    if (t->gd) gd_target_free(t->gd);
     memset(t, 0, sizeof *t);
     t->addr = addr; t->stride = stride ? stride : 512; t->fmt = fmt; t->s = g_set.scale;
     t->w = t->stride > 512 ? 512 : t->stride;
@@ -176,6 +205,7 @@ static Target *get_target(u32 addr, int stride, int fmt)
     if (t->h < 1) t->h = 1;
     t->color = calloc((size_t)t->w * t->s * t->h * t->s, 4);
     t->depth = calloc((size_t)t->w * t->s * t->h * t->s, 2);
+    if (g_gd) t->gd = gd_target_new(t->w * t->s, t->h * t->s);
     vram_to_target(t);
     t->last_used = g_frame;
     rt_log("GE: render target %08X, %dx%d (stride %d, format %d), drawn at %dx%d", t->addr, t->w, t->h, t->stride, fmt, t->w * t->s, t->h * t->s);
@@ -183,12 +213,14 @@ static Target *get_target(u32 addr, int stride, int fmt)
 }
 
 /* Test runs: save every render target's high-resolution copy as a BMP. */
+static int gd_my_thread(void);
 void ge_dump_targets(void)
 {
     ge_flush_r(4);
     for (int i = 0; i < MAX_TARGETS; i++) {
         Target *t = &g_rt[i];
         if (!t->color) continue;
+        if (g_gd && t->gd && gd_my_thread()) gd_target_download(t->gd, t->color);
         char name[64];
         snprintf(name, sizeof name, "native_rt_%08X_f%d.bmp", t->addr, t->fmt);
         FILE *f = fopen(name, "wb");
@@ -211,6 +243,7 @@ int ge_display_image(u32 addr, int stride, int fmt, u32 **pixels, int *w, int *h
     Target *t = find_target(addr);
     if (!t || t->stride != stride) return 0;
     target_check(t);                      /* the game may have drawn this frame itself */
+    if (g_gd && t->gd && gd_my_thread()) { ge_flush_r(14); gd_target_download(t->gd, t->color); }
     *pixels = t->color; *w = t->w * t->s; *h = t->h * t->s;
     return 1;
 }
@@ -225,7 +258,7 @@ static u32 rel_addr(u32 data) { return (((base_reg << 8) & 0x0F000000u) | (data 
 
 /* ------------------------------------------------------------------ textures */
 
-typedef struct { u64 key, hash; int w, h; u32 *px; u64 used; u64 seen_list, seen_epoch; } TexEntry;
+typedef struct { u64 key, hash; int w, h; u32 *px; u64 used; u64 seen_list, seen_epoch; struct GdTex *gd; } TexEntry;
 /* bumped by anything that can change memory while a list runs: block copies, palette loads, GE interrupts */
 static u64 g_mem_epoch = 1;
 #define TEX_CACHE 512
@@ -334,6 +367,7 @@ static TexEntry *get_texture_inner(void)
     slot->seen_list = g_list_serial; slot->seen_epoch = g_mem_epoch;
     if (slot->px && slot->key == key && slot->hash == hash && slot->w == w && slot->h == h) { slot->used = g_frame; return slot; }
     defer_free(slot->px);                        /* queued draws may still sample it: freed at the next flush */
+    if (slot->gd) { ge_flush_r(6); gd_tex_free(slot->gd); slot->gd = NULL; }
     slot->key = key; slot->hash = hash; slot->w = w; slot->h = h; slot->used = g_frame;
     slot->px = malloc((size_t)w * h * 4);
     u32 *o = slot->px;
@@ -641,9 +675,15 @@ typedef struct {
     int flat;
     int colortest_on;
     int cull_on, cull_cw;
+    Target *tex_rt;                  /* Direct3D: texture is this render target */
+    void *gd_tex;                    /* Direct3D: the texture */
+    float uvxf[4];                   /* Direct3D: texture coordinate scale and offset */
 } Raster;
 
 static Raster R;
+
+#include "ge_d3d.inc"
+static int gd_my_thread(void) { return GetCurrentThreadId() == g_gd_thread; }
 
 static u32 sample_tex(const Raster *Q, float u, float v)
 {
@@ -859,14 +899,14 @@ static u64 draw_sprite(const Raster *Q, int band, int nb, Vtx a, Vtx b, int thro
 typedef struct { int kind, through, state; Vtx v[3]; } Job;
 #define MAX_JOBS 16384
 #define MAX_STATES 4096
-#define MAX_THREADS 32
+#define GE_MAX_THREADS 32
 static Job g_jobs[MAX_JOBS];
 static int g_njobs;
 static Raster g_states[MAX_STATES];
 static int g_nstates, g_state_dirty = 1;
 static int g_nthreads = 1;
-static HANDLE g_go[MAX_THREADS];
-static u64 g_pix[MAX_THREADS];
+static HANDLE g_go[GE_MAX_THREADS];
+static u64 g_pix[GE_MAX_THREADS];
 
 static void run_jobs(int band)
 {
@@ -907,7 +947,10 @@ static DWORD WINAPI raster_worker(void *arg)
 u64 g_perf_flushes, g_perf_flush_us, g_perf_jobs;
 static void ge_flush(void)
 {
-    if (g_njobs) {
+    if (g_gd) {
+        if (!gd_my_thread()) return;          /* only the game thread talks to Direct3D */
+        gd_submit();
+    } else if (g_njobs) {
         u64 t0 = now_us();
         g_perf_flushes++; g_perf_jobs += (u64)g_njobs;
         g_left = g_nthreads - 1;
@@ -931,6 +974,12 @@ static void ge_flush_r(int why) { if (g_njobs) g_flush_why[why]++; ge_flush(); }
 
 static void enqueue(int kind, const Vtx *a, const Vtx *b, const Vtx *c, int through)
 {
+    if (g_gd) {
+        if (g_state_dirty) { gd_submit(); g_gb_state = R; g_state_dirty = 0; }
+        R.t->queued = 1;
+        if (kind == 0) gd_add_triangle(a, b, c, through); else gd_add_sprite(a, b, through);
+        return;
+    }
     if (g_njobs == MAX_JOBS) ge_flush_r(7);
     if (g_state_dirty) {
         if (g_nstates == MAX_STATES) ge_flush_r(8);
@@ -949,7 +998,7 @@ static void raster_threads_start(void)
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     int n = (int)si.dwNumberOfProcessors;
-    if (n > MAX_THREADS) n = MAX_THREADS;
+    if (n > GE_MAX_THREADS) n = GE_MAX_THREADS;
     if (n < 1) n = 1;
     for (int i = 1; i < n; i++) {
         g_go[i] = CreateEventA(NULL, FALSE, FALSE, NULL);
@@ -1002,6 +1051,33 @@ static void tri3d(Vtx a, Vtx b, Vtx c, int through)
 
 /* ------------------------------------------------------------------ setting up a draw */
 
+/* Direct3D: a texture that is (part of) a render target of the same pixel format is sampled
+   straight from the target, at full resolution, without going through VRAM. */
+static Target *texture_target(float *uvxf)
+{
+    u32 addr = (cmd[0xA0] & 0xFFFFF0) | ((cmd[0xA8] << 8) & 0x0F000000u);
+    if ((addr & 0x1F000000u) != 0x04000000u) return NULL;
+    addr = 0x04000000u | (addr & 0x1FFFFF);
+    int fmt = cmd[0xC3] & 15, bufw = cmd[0xA8] & 0x7FF;
+    if (fmt > 3 || (cmd[0xC2] & 1)) return NULL;          /* palette, compressed or swizzled */
+    /* targets can overlap (two halves of one buffer): the one starting at the address wins */
+    for (int pass = 0; pass < 2; pass++)
+    for (int i = 0; i < MAX_TARGETS; i++) {
+        Target *t = &g_rt[i];
+        if (!t->color || !t->gd || addr < t->addr || addr >= t->addr + target_bytes(t)) continue;
+        if (pass == 0 && addr != t->addr) continue;
+        if (bpp_of_fb(t->fmt) != (fmt == 3 ? 4 : 2) || bufw != t->stride) continue;
+        u32 px = (addr - t->addr) / (u32)bpp_of_fb(t->fmt);
+        int ox = (int)(px % (u32)t->stride), oy = (int)(px / (u32)t->stride);
+        int tw = 1 << (cmd[0xB8] & 15), th = 1 << ((cmd[0xB8] >> 8) & 15);
+        uvxf[0] = (float)tw / t->w; uvxf[1] = (float)th / t->h;
+        uvxf[2] = (float)ox / t->w; uvxf[3] = (float)oy / t->h;
+        if (t->checked != g_list_serial) { t->checked = g_list_serial; target_check(t); }
+        return t;
+    }
+    return NULL;
+}
+
 static void setup_raster(void)
 {
     u32 fbp = (cmd[0x9C] & 0xFFFFF0) | ((cmd[0x9D] << 8) & 0xFF000000u);
@@ -1016,8 +1092,17 @@ static void setup_raster(void)
     R.clear_bits = (cmd[0xD3] >> 8) & 7;
     R.tex_on = (cmd[0x1E] & 1) && !R.clear;
     if (R.tex_on) {
-        TexEntry *te = get_texture();
-        R.tex = te->px; R.tex_w = te->w; R.tex_h = te->h;
+        R.tex_rt = NULL; R.gd_tex = NULL;
+        R.uvxf[0] = R.uvxf[1] = 1; R.uvxf[2] = R.uvxf[3] = 0;
+        Target *tt = g_gd ? texture_target(R.uvxf) : NULL;
+        if (tt) {
+            R.tex_rt = tt; R.tex = NULL;
+            R.tex_w = 1 << (cmd[0xB8] & 15); R.tex_h = 1 << ((cmd[0xB8] >> 8) & 15);
+        } else {
+            TexEntry *te = get_texture();
+            R.tex = te->px; R.tex_w = te->w; R.tex_h = te->h;
+            if (g_gd) { if (!te->gd) te->gd = gd_tex_new(te->w, te->h, te->px); R.gd_tex = te->gd; }
+        }
         R.tex_linear = g_set.smooth ? 1 : ((cmd[0xC6] >> 8) & 1);
         R.clamp_u = cmd[0xC7] & 1; R.clamp_v = (cmd[0xC7] >> 8) & 1;
         R.tfunc = cmd[0xC9] & 7; R.talpha = (cmd[0xC9] >> 8) & 1; R.tdouble = (cmd[0xC9] >> 16) & 1;
@@ -1124,6 +1209,7 @@ static void do_transfer(void)
     g_mem_epoch++;
     ge_flush_r(9);
     sync_targets_overlapping(src, src + (u32)(sw * (sy + h) * bpp), 1);
+    sync_targets_overlapping(dst, dst + (u32)(dw * (dy + h) * bpp), 1);   /* Direct3D: VRAM up to date first */
     for (int y = 0; y < h; y++)
         memmove(PTR(dst + (u32)(((dy + y) * dw + dx) * bpp)), PTR(src + (u32)(((sy + y) * sw + sx) * bpp)), (size_t)w * bpp);
     sync_targets_overlapping(dst, dst + (u32)(dw * (dy + h) * bpp), 0);
@@ -1158,8 +1244,9 @@ static void run_list(GeList *L)
     run_list_inner(L);
     ge_flush_r(11);
     u64 h0 = now_us();
-    for (int i = 0; i < MAX_TARGETS; i++)
-        if (g_rt[i].color && g_rt[i].touched == g_list_serial) g_rt[i].vhash = vram_hash(&g_rt[i]);
+    if (!g_gd)                                /* drawing wrote through to VRAM: remember what is there now */
+        for (int i = 0; i < MAX_TARGETS; i++)
+            if (g_rt[i].color && g_rt[i].touched == g_list_serial) g_rt[i].vhash = vram_hash(&g_rt[i]);
     g_perf_check += now_us() - h0;
     g_perf_ge += now_us() - t;
 }
@@ -1266,7 +1353,39 @@ void ge_init(void)
     memset(cmd, 0, sizeof cmd);
     cmd[0xD5] = (479) | (271 << 10);
     cmd[0x9D] = 512;
-    raster_threads_start();
+    if (g_set.renderer && gd_init()) g_gd = 1;
+    else raster_threads_start();
+}
+
+/* The window: Direct3D puts the target on screen itself. Returns 0 to let video.c do it. */
+static Target *g_shown;
+int ge_present(u32 addr, int stride, HWND hwnd)
+{
+    if (!g_gd) return 0;
+    Target *t = find_target(addr);
+    if (!t || t->stride != stride) return 0;
+    target_check(t);
+    ge_flush_r(15);
+    /* nothing new since the last time (the game draws 30 or fewer frames a second): keep it */
+    static u64 shown_draws;
+    static RECT shown_rc;
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    if (t == g_shown && g_gd_draws == shown_draws && !memcmp(&rc, &shown_rc, sizeof rc)) return 1;
+    if (!gd_present(t, hwnd, g_set.widescreen)) return 0;
+    g_shown = t; shown_draws = g_gd_draws; shown_rc = rc;
+    return 1;
+}
+
+/* Screenshots: the last picture put on screen. */
+int ge_snapshot(u32 **px, int *w, int *h, int *sw, int *sh)
+{
+    Target *t = g_shown;
+    if (!g_gd || !t || !t->gd) return 0;
+    if (gd_my_thread()) { ge_flush_r(16); gd_target_download(t->gd, t->color); }
+    *px = t->color; *w = t->w * t->s; *h = t->h * t->s;
+    *sw = (t->w >= 480 ? 480 : t->w) * t->s; *sh = (t->h >= 272 ? 272 : t->h) * t->s;
+    return 1;
 }
 
 /* ------------------------------------------------------------------ system calls */

@@ -91,6 +91,7 @@ typedef struct {
     int vsync;
     int volume;         /* 0-100 */
     int log_hle;        /* log every system call */
+    int renderer;       /* 1 = Direct3D WARP (processor), 0 = the older built-in renderer */
 } Settings;
 extern Settings g_set;
 void settings_load(void);

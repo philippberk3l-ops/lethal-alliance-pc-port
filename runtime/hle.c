@@ -12,7 +12,7 @@ typedef u32 (*HleFn)(CPU *c);
 
 u32 g_module_uid;
 char g_set_args[256];
-Settings g_set = { 2, 0, 1, 0, 1, 80, 0 };
+Settings g_set = { 2, 0, 1, 0, 1, 80, 0, 1 };
 static int g_language = 1, g_confirm_cross = 1;
 
 /* The options the disc's loader starts the game with: the start map, read from the disc
@@ -45,6 +45,7 @@ void settings_load(void)
                   "# language: 1 English, 2 French, 3 Spanish, 4 German, 5 Italian\nlanguage=1\n"
                   "# confirm_cross: 1 = Cross confirms, Circle cancels\nconfirm_cross=1\n"
                   "# args: start-up options for the game, such as -lang en\nargs=\n"
+                  "# renderer: 1 = Direct3D WARP (fast, on the processor), 0 = the older built-in renderer\nrenderer=1\n"
                   "log_hle=0\n", f);
             fclose(f);
         }
@@ -67,6 +68,7 @@ void settings_load(void)
         else if (!strcmp(line, "confirm_cross")) g_confirm_cross = n;
         else if (!strcmp(line, "args")) snprintf(g_set_args, sizeof g_set_args, "%s", v);
         else if (!strcmp(line, "log_hle")) g_set.log_hle = n;
+        else if (!strcmp(line, "renderer")) g_set.renderer = n;
     }
     fclose(f);
 }
