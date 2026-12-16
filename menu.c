@@ -446,7 +446,7 @@ static void page_settings(HDC dc)
 {
     static const wchar_t *lang[5] = {L"English", L"Fran\x00E7" L"ais", L"Espa\x00F1ol", L"Deutsch", L"Italiano"};
     ONE(266, 78, L"Used at the next start", 14, 400, DIM);
-    ONE(266, 104, L"Picture size  (the processor draws it: bigger is sharper, but slower)", 14, 400, MID);
+    ONE(266, 104, L"Picture size  (bigger is sharper, but slower)", 14, 400, MID);
     choice(dc, B_SC1, L"PSP  480\x00D7" L"272", scale_sel == 1);
     choice(dc, B_SC2, L"2\x00D7  960\x00D7" L"544", scale_sel == 2);
     choice(dc, B_SC3, L"3\x00D7  1440\x00D7" L"816", scale_sel == 3);
@@ -460,6 +460,7 @@ static void page_settings(HDC dc)
     ONE(266, 356, L"Screen", 14, 400, MID);
     choice(dc, B_WIN, L"Window", !full_sel);
     choice(dc, B_FULL, L"Full screen", full_sel);
+
     ONE(266, 440, L"Language", 14, 400, MID);
     for (int i = 0; i < 5; i++) choice(dc, B_L1 + i, lang[i], lang_sel == i + 1);
     ONE(266, 518, L"More settings (sound volume, vsync) are in native_settings.txt.", 13, 400, DIM);
