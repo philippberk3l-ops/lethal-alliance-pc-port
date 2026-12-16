@@ -54,6 +54,8 @@ static Target g_rt[MAX_TARGETS];
 static Target *g_cur_rt;
 static u64 g_frame;
 int g_ge_dump;
+static int g_ge_dump_len = 60;          /* frames to log (--gedump: 60, F12 bug report: 3) */
+static char g_bug_base[MAX_PATH];        /* F12: bug_reports\\<time>, without extension */
 static u64 g_frame_dummy;
 static u64 g_prims, g_lists_run;
 static u64 g_list_serial = 1;        /* counts display-list runs */
@@ -225,15 +227,18 @@ static Target *get_target(u32 addr, int stride, int fmt)
 
 /* Test runs: save every render target's high-resolution copy as a BMP. */
 static int gd_my_thread(void);
-void ge_dump_targets(void)
+static void ge_dump_targets_to(const char *prefix);
+void ge_dump_targets(void) { ge_dump_targets_to(NULL); }
+static void ge_dump_targets_to(const char *prefix)
 {
     ge_flush_r(4);
     for (int i = 0; i < MAX_TARGETS; i++) {
         Target *t = &g_rt[i];
         if (!t->color) continue;
         if (g_gd && t->gd && gd_my_thread()) gd_target_download(t->gd, t->color);
-        char name[64];
-        snprintf(name, sizeof name, "native_rt_%08X_f%d.bmp", t->addr, t->fmt);
+        char name[MAX_PATH + 64];
+        if (prefix) snprintf(name, sizeof name, "%s_target_%08X.bmp", prefix, t->addr);
+        else snprintf(name, sizeof name, "native_rt_%08X_f%d.bmp", t->addr, t->fmt);
         FILE *f = fopen(name, "wb");
         if (!f) continue;
         int w = t->w * t->s, h = t->h * t->s;
@@ -1220,7 +1225,7 @@ static void do_prim(u32 data)
         read_vertex(&f, vaddr + idx * (u32)stride, &vb[i], NULL);
     }
     g_perf_vtx_us += now_us() - tv0;
-    if (g_ge_dump && g_frame >= (u64)g_ge_dump && g_frame < (u64)g_ge_dump + 60) {   /* --gedump FRAME: log draws of 4 frames */
+    if (g_ge_dump && g_frame >= (u64)g_ge_dump && g_frame < (u64)g_ge_dump + g_ge_dump_len) {   /* --gedump FRAME: log draws of 4 frames */
         rt_log("prim type %d n %d vt %06X through %d tex %d %dx%d fmt %d clear %d | fb %08X/%d/%d tex %08X/%d blend %d %X | vp %.1f %.1f c %.1f %.1f off %.2f %.2f",
                type, count, vt, through, R.tex_on, R.tex_w, R.tex_h, cmd[0xC3] & 15, R.clear,
                R.t->addr, R.t->stride, R.t->fmt, (cmd[0xA0] & 0xFFFFF0) | ((cmd[0xA8] << 8) & 0x0F000000u), cmd[0xA8] & 0x7FF,
@@ -1386,7 +1391,7 @@ static void run_list_inner(GeList *L)
     L->state = L_DONE;
 }
 
-int ge_dumping(void) { return g_ge_dump && g_frame >= (u64)g_ge_dump && g_frame < (u64)g_ge_dump + 60; }
+int ge_dumping(void) { return g_ge_dump && g_frame >= (u64)g_ge_dump && g_frame < (u64)g_ge_dump + g_ge_dump_len; }
 
 u32 ge_enqueue(u32 list, u32 stall, int cbid, u32 arg, int head)
 {
@@ -1415,7 +1420,27 @@ int ge_list_state(u32 id)
     return L->id == id ? L->state : L_DONE;
 }
 
-void ge_run_pending(void) { g_frame++; if (g_ge_dump && g_frame % 300 == 0) rt_log("GE: frame %llu, %llu draws, %llu lists so far", (unsigned long long)g_frame, (unsigned long long)g_prims, (unsigned long long)g_lists_run); }
+/* F12: log every draw of the next frames and keep them, with a screenshot, in bug_reports. */
+void ge_bug_report(const char *base)
+{
+    if (g_bug_base[0]) return;                       /* one at a time */
+    snprintf(g_bug_base, sizeof g_bug_base, "%s", base);
+    g_ge_dump = (int)g_frame + 1; g_ge_dump_len = 3;
+    rt_log("F12: bug report %s, logging the draws of frames %d to %d", base, g_ge_dump, g_ge_dump + 2);
+}
+static void bug_report_done(void)
+{
+    extern char g_exe_dir[];
+    char from[MAX_PATH], to[MAX_PATH];
+    rt_log("F12: bug report finished");
+    snprintf(from, sizeof from, "%s\\native_log.txt", g_exe_dir);
+    snprintf(to, sizeof to, "%s.txt", g_bug_base);
+    CopyFileA(from, to, FALSE);
+    ge_dump_targets_to(g_bug_base);
+    g_bug_base[0] = 0; g_ge_dump = 0; g_ge_dump_len = 60;
+}
+void ge_run_pending(void) { g_frame++;
+    if (g_bug_base[0] && g_frame >= (u64)g_ge_dump + g_ge_dump_len) bug_report_done(); if (g_ge_dump && g_frame % 300 == 0) rt_log("GE: frame %llu, %llu draws, %llu lists so far", (unsigned long long)g_frame, (unsigned long long)g_prims, (unsigned long long)g_lists_run); }
 
 void ge_init(void)
 {

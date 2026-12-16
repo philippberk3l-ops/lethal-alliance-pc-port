@@ -18,7 +18,9 @@ PROCESSOR: it needs AVX2 and FMA (Intel Core from the 4th generation, 2013, on; 
 The processor draws the picture (no graphics card is used), so a bigger picture size costs speed.
 
 CONTROLS: keyboard (WASD move, arrows d-pad, K/Space Cross, L Circle, J Square, I Triangle, Q/E L/R, Enter Start,
-Backspace Select) or an Xbox controller. F11 or Alt+Enter = full screen. The start menu's Controls page lists them all.
+Backspace Select) or an Xbox controller. F11 or Alt+Enter = full screen. F12 = bug report: when
+something looks wrong, press F12 right there; a screenshot and the frame's draw list are saved in
+the game folder's bug_reports folder. The start menu's Controls page lists them all.
 
 SETTINGS: in the start menu, or in native_settings.txt next to the game.
 

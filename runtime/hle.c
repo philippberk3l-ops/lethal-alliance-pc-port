@@ -613,7 +613,8 @@ static const struct { const char *name; HleFn fn; } g_impl[] = {
     {"sceKernelLoadModule", mod_LoadModule}, {"sceKernelStartModule", hle_Zero}, {"sceKernelStopModule", hle_Zero},
     {"sceKernelUnloadModule", hle_Zero}, {"sceKernelGetModuleId", mod_GetModuleId},
     {"sceKernelGetModuleIdByAddress", mod_GetModuleId}, {"sceKernelQueryModuleInfo", mod_QueryModuleInfo},
-    {"sceKernelLoadExec", exec_LoadExec}, {"sceKernelExitGame", exec_ExitGame}, {"sceKernelRegisterExitCallback", hle_Zero},
+    {"sceKernelLoadExec", exec_LoadExec}, {"sceKernelExitGame", exec_ExitGame},
+    {"ModuleMgrForUser_8F2DF740", exec_ExitGame},   /* sceKernelStopUnloadSelfModuleWithStatus: the game ending itself */ {"sceKernelRegisterExitCallback", hle_Zero},
     /* files and the UMD */
     {"sceIoOpen", io_Open}, {"sceIoClose", io_Close}, {"sceIoRead", io_Read}, {"sceIoWrite", io_Write},
     {"sceIoLseek", io_Lseek}, {"sceIoOpenAsync", io_OpenAsync}, {"sceIoReadAsync", io_ReadAsync},
@@ -697,6 +698,8 @@ void hle_bind(const ModuleDesc *m)
             if (!strcmp(g_impl[k].name, m->imports[i].name)) { g_bound[i] = g_impl[k].fn; break; }
         if (!g_bound[i]) {
             g_bound[i] = strstr(m->imports[i].lib, "sceNet") ? net_Unavailable : hle_unimplemented;
+            rt_log("   not implemented: %s (%s)%s", m->imports[i].name, m->imports[i].lib,
+                   g_bound[i] == net_Unavailable ? " - answers 'no network'" : "");
             missing++;
         }
     }

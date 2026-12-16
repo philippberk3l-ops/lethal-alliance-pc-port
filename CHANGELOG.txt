@@ -1,5 +1,13 @@
 Lethal Alliance PC - changes
 
+0.4.3
+- F12 saves a bug report in bug_reports (next to the game): a screenshot, every picture buffer,
+  and the list of everything drawn in the next 3 frames. Press it where something shows
+  through or a texture is missing, so the exact draw can be found and fixed.
+- The game's call to end itself (sceKernelStopUnloadSelfModuleWithStatus) now closes it
+  cleanly. native_log.txt lists the system calls that are not implemented: apart from one
+  clock call the game never makes, they are all ad-hoc network play (answered "no network").
+
 0.4.2
 - Much smoother in a window: the picture is handed to Windows with the flip model instead of
   the old blit model, which made Windows copy every frame once more. At scale 4 in a window the

@@ -213,7 +213,7 @@ void input_script(const char *spec)
         {"select", PSP_SELECT}, {"start", PSP_START}, {"up", PSP_UP}, {"right", PSP_RIGHT},
         {"down", PSP_DOWN}, {"left", PSP_LEFT}, {"l", PSP_L}, {"r", PSP_R},
         {"triangle", PSP_TRI}, {"circle", PSP_CIRCLE}, {"cross", PSP_CROSS}, {"square", PSP_SQUARE},
-        {"sup", 1u << 28}, {"sdown", 1u << 29}, {"sleft", 1u << 30}, {"sright", 1u << 31},   /* left stick */
+        {"bug", 1u << 27}, {"sup", 1u << 28}, {"sdown", 1u << 29}, {"sleft", 1u << 30}, {"sright", 1u << 31},   /* left stick */
         {"shot", 0}};                                   /* shot@T: only a screenshot */
     g_t0 = now_s();
     char buf[1024];
@@ -250,9 +250,31 @@ static u32 script_buttons(void)
     return b;
 }
 
+/* F12: save a bug report (screenshot + every draw of the next frames) in bug_reports. */
+static void bug_report_key(void)
+{
+    static int was_down;
+    int down = g_keys[VK_F12] || (script_buttons() & (1u << 27));   /* test runs: "bug@T" */
+    if (down && !was_down) {
+        extern char g_exe_dir[];
+        void ge_bug_report(const char *base);
+        char dir[MAX_PATH], base[MAX_PATH], shot[MAX_PATH + 8];
+        SYSTEMTIME st; GetLocalTime(&st);
+        snprintf(dir, sizeof dir, "%s\\bug_reports", g_exe_dir);
+        CreateDirectoryA(dir, NULL);
+        snprintf(base, sizeof base, "%s\\%04d-%02d-%02d_%02d-%02d-%02d", dir, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        snprintf(shot, sizeof shot, "%s.bmp", base);
+        video_screenshot(shot);
+        ge_bug_report(base);
+        SetWindowTextA(g_hwnd, "Star Wars: Lethal Alliance - PC  (bug report saved)");
+    }
+    was_down = down;
+}
+
 void input_read(u32 *buttons, u8 *lx, u8 *ly, u8 *rx, u8 *ry)
 {
-    u32 b = script_buttons();
+    bug_report_key();
+    u32 b = script_buttons() & ~(1u << 27);   /* the bug-report press is not a PSP button */
     int ax = 0, ay = 0;
     if (b & (1u << 28)) ay -= 127;
     if (b & (1u << 29)) ay += 127;
