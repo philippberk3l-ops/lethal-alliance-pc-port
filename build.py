@@ -35,7 +35,7 @@ CFLAGS = ["-target", "x86_64-windows-gnu", "-march=x86_64_v3", "-O2", "-fwrapv",
           "-gline-tables-only", "-I", RUNTIME, "-Wno-everything"]
 RUNTIME_FLAGS = CFLAGS[:-1] + ["-Wall", "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable",
                                "-Wno-missing-braces"]
-LIBS = ["-lwinmm", "-lgdi32", "-luser32", "-ld3d11", "-ld3dcompiler_47", "-ldxguid"]
+LIBS = ["-lwinmm", "-lgdi32", "-luser32", "-ld3d11", "-ld3dcompiler_47", "-ldxguid", "-lmfplat", "-lmfuuid", "-lole32"]
 
 
 def find_iso():

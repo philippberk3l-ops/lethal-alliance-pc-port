@@ -490,11 +490,15 @@ u32 audio_ChangeChannelConfig(CPU *c) { if (A(0) < 8) g_ach[A(0)].mono = A(1) ==
 u32 audio_ChangeChannelVolume(CPU *c) { if (A(0) < 8) { g_ach[A(0)].lvol = (int)A(1); g_ach[A(0)].rvol = (int)A(2); } return 0; }
 u32 audio_GetChannelRestLength(CPU *c) { return A(0) < 9 ? (u32)audio_queued((int)A(0)) : 0; }
 
+u64 g_snd_blocks; int g_snd_peak;            /* sound meter for the speed log */
 static void audio_out(int ch, int lvol, int rvol, u32 buf, int block)
 {
     AudioCh *a = &g_ach[ch];
     int n = a->samples;
     if (n <= 0 || !buf) return;
+    {   const s16 *q = (const s16 *)PTR(buf); int m = a->mono ? n : 2 * n;
+        for (int i = 0; i < m; i += 7) { int v = q[i] < 0 ? -q[i] : q[i]; if (v > g_snd_peak) g_snd_peak = v; }
+        g_snd_blocks++; }
     /* Like the PSP, a channel holds one buffer while another plays: wait for room. */
     /* Let the game run up to 4 blocks ahead, so a slow frame does not leave the device empty. */
     while (block && audio_queued(ch) >= 4 * n) thread_wait(W_DELAY, 0, 1000, 0);
@@ -523,78 +527,14 @@ u32 audio_Output2OutputBlocking(CPU *c) { audio_out(8, (int)A(0), (int)A(0), A(1
 u64 audio_next_event(u64 now) { return 0; }
 void wait_timed_out(Thread *t) { }
 
-/* ------------------------------------------------------------------ video (MPEG) stand-ins */
+/* ------------------------------------------------------------------ video (MPEG): mpeg.c */
 
-/* Videos are not decoded yet: the stream reports that it has ended, so the game
-   moves on as if the video had finished. */
-u32 mpeg_QueryMemSize(CPU *c) { return 0x10000; }
-u32 mpeg_RingbufferQueryMemSize(CPU *c) { return A(0) * 2048u; }
-/* Videos are not decoded yet. The ring buffer still works like the PSP's (layout as
-   SceMpegRingbuffer): putting data calls the game's reader, taking video or audio drains
-   it, so the game reads the whole movie file quickly, sees the stream end and goes on. */
-static u32 g_mpeg_rb;
-u32 mpeg_RingbufferConstruct(CPU *c)
-{
-    u32 rb = A(0);
-    memset(PTR(rb), 0, 0x2C);
-    SW(rb + 0x00, A(1));     /* packets */
-    SW(rb + 0x10, 2048);     /* packet size */
-    SW(rb + 0x14, A(2));     /* data */
-    SW(rb + 0x18, A(4));     /* fill callback */
-    SW(rb + 0x1C, A(5));     /* callback argument */
-    SW(rb + 0x20, A(2) + A(1) * 2048u);
-    return 0;
-}
-u32 mpeg_RingbufferAvailableSize(CPU *c)
-{
-    if (getenv("NATIVE_LOG_MPEG")) { u32 pl = A(0) - 0x28; static u32 last; u32 v = LW(pl + 0x1C);
-        if (v != last) { last = v; rt_log("mpeg: read %X of %X, buffered %u", v, LW(LW(pl + 0x170) + 0x108), LW(A(0) + 0x0C)); } }
-    return LW(A(0)) - LW(A(0) + 0x0C);
-}
-u32 mpeg_RingbufferPut(CPU *c)
-{
-    /* videos can't be decoded yet: report a read error, and the game's player marks the
-       movie finished (state 5) and goes on, which skips it */
-    /* videos can't be decoded yet: take every packet as if it was shown at once, so the
-       game's count reaches the movie's size within a second or two and the movie ends */
-    if (!getenv("NATIVE_MPEG_READ")) {
-        static int told; if (!told++) rt_log("videos are skipped for now");
-        u32 want = A(1), avail = LW(A(0)) - LW(A(0) + 0x0C);
-        return want < avail ? want : avail;
-    }
-    u32 rb = A(0), want = A(1), avail = LW(rb) - LW(rb + 0x0C);
-    if (want > avail) want = avail;
-    if (!want || !LW(rb + 0x18)) return 0;
-    u32 got = guest_call(c, LW(rb + 0x18), LW(rb + 0x14), want, LW(rb + 0x1C), 0);
-    if ((s32)got <= 0) return got;
-    if (got > want) got = want;
-    SW(rb + 0x0C, LW(rb + 0x0C) + got);
-    SW(rb + 0x08, LW(rb + 0x08) + got);
-    return got;
-}
-static u32 mpeg_drain(void)
-{
-    if (g_mpeg_rb) { SW(g_mpeg_rb + 0x04, LW(g_mpeg_rb + 0x04) + LW(g_mpeg_rb + 0x0C)); SW(g_mpeg_rb + 0x0C, 0); }
-    return 0x80618001u;                                   /* no more data */
-}
-u32 mpeg_Create(CPU *c) { if (A(0)) SW(A(0), A(1)); g_mpeg_rb = A(3); return 0; }
-u32 mpeg_QueryStreamOffset(CPU *c)
-{
-    u8 *h = PTR(A(1));
-    SW(A(2), (u32)h[8] << 24 | (u32)h[9] << 16 | (u32)h[10] << 8 | h[11]);
-    return 0;
-}
-u32 mpeg_QueryStreamSize(CPU *c)
-{
-    u8 *h = PTR(A(0));
-    SW(A(1), (u32)h[12] << 24 | (u32)h[13] << 16 | (u32)h[14] << 8 | h[15]);
-    return 0;
-}
-u32 mpeg_RegistStream(CPU *c) { return 0x34340000u | A(1); }
-u32 mpeg_MallocAvcEsBuf(CPU *c) { return 1; }
-u32 mpeg_NoData(CPU *c) { return mpeg_drain(); }
-u32 mpeg_AvcDecode(CPU *c) { if (A(4)) SW(A(4), 0); return mpeg_drain(); }
-u32 mpeg_QueryAtracEsSize(CPU *c) { if (A(1)) SW(A(1), 2112); if (A(2)) SW(A(2), 8192); return 0; }
+u32 mpeg_QueryMemSize(CPU *c); u32 mpeg_RingbufferQueryMemSize(CPU *c); u32 mpeg_RingbufferConstruct(CPU *c);
+u32 mpeg_RingbufferAvailableSize(CPU *c); u32 mpeg_RingbufferPut(CPU *c); u32 mpeg_Create(CPU *c);
+u32 mpeg_QueryStreamOffset(CPU *c); u32 mpeg_QueryStreamSize(CPU *c); u32 mpeg_RegistStream(CPU *c);
+u32 mpeg_MallocAvcEsBuf(CPU *c); u32 mpeg_QueryAtracEsSize(CPU *c); u32 mpeg_FlushAllStream(CPU *c);
+u32 mpeg_GetAvcAu(CPU *c); u32 mpeg_AvcDecode(CPU *c); u32 mpeg_AvcDecodeStop(CPU *c);
+u32 mpeg_GetAtracAu(CPU *c); u32 mpeg_AtracDecode(CPU *c); u32 mpeg_Delete(CPU *c); u32 mpeg_UnRegistStream(CPU *c);
 
 /* ------------------------------------------------------------------ networking stand-ins */
 
@@ -719,14 +659,14 @@ static const struct { const char *name; HleFn fn; } g_impl[] = {
     {"sceUtilityLoadNetModule", hle_Zero}, {"sceUtilityUnloadNetModule", hle_Zero},
     /* video */
     {"sceMpegInit", hle_Zero}, {"sceMpegFinish", hle_Zero}, {"sceMpegQueryMemSize", mpeg_QueryMemSize},
-    {"sceMpegCreate", mpeg_Create}, {"sceMpegDelete", hle_Zero}, {"sceMpegRingbufferQueryMemSize", mpeg_RingbufferQueryMemSize},
+    {"sceMpegCreate", mpeg_Create}, {"sceMpegDelete", mpeg_Delete}, {"sceMpegRingbufferQueryMemSize", mpeg_RingbufferQueryMemSize},
     {"sceMpegRingbufferConstruct", mpeg_RingbufferConstruct}, {"sceMpegRingbufferDestruct", hle_Zero},
     {"sceMpegRingbufferPut", mpeg_RingbufferPut}, {"sceMpegRingbufferAvailableSize", mpeg_RingbufferAvailableSize},
     {"sceMpegQueryStreamOffset", mpeg_QueryStreamOffset}, {"sceMpegQueryStreamSize", mpeg_QueryStreamSize},
-    {"sceMpegRegistStream", mpeg_RegistStream}, {"sceMpegUnRegistStream", hle_Zero},
+    {"sceMpegRegistStream", mpeg_RegistStream}, {"sceMpegUnRegistStream", mpeg_UnRegistStream},
     {"sceMpegMallocAvcEsBuf", mpeg_MallocAvcEsBuf}, {"sceMpegFreeAvcEsBuf", hle_Zero}, {"sceMpegInitAu", hle_Zero},
-    {"sceMpegGetAvcAu", mpeg_NoData}, {"sceMpegGetAtracAu", mpeg_NoData}, {"sceMpegAvcDecode", mpeg_AvcDecode},
-    {"sceMpegAvcDecodeStop", hle_Zero}, {"sceMpegAtracDecode", hle_Zero}, {"sceMpegFlushAllStream", hle_Zero},
+    {"sceMpegGetAvcAu", mpeg_GetAvcAu}, {"sceMpegGetAtracAu", mpeg_GetAtracAu}, {"sceMpegAvcDecode", mpeg_AvcDecode},
+    {"sceMpegAvcDecodeStop", mpeg_AvcDecodeStop}, {"sceMpegAtracDecode", mpeg_AtracDecode}, {"sceMpegFlushAllStream", mpeg_FlushAllStream},
     {"sceMpegQueryAtracEsSize", mpeg_QueryAtracEsSize},
     /* networking: no ad hoc play */
     {"sceNetInit", hle_Zero}, {"sceNetTerm", hle_Zero}, {"sceNetGetLocalEtherAddr", net_GetLocalEtherAddr},
