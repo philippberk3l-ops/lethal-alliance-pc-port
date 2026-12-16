@@ -1,5 +1,12 @@
 Lethal Alliance PC - changes
 
+0.4.0
+- Movies play: the intro crawl and the cutscenes are decoded with Windows' own H.264 decoder
+  (Media Foundation, part of Windows; nothing extra to install). L or R (keyboard Q or E) skips
+  a movie, as on the PSP.
+- Movie sound is still silent (its ATRAC3plus format needs its own decoder; next step). The
+  game's other sound and music are unchanged.
+
 0.3.1
 - Levels run faster: the texture cache keeps 8 entries per slot instead of 1, so a level's
   textures no longer push each other out and get rebuilt every frame (texture work per second
