@@ -1,5 +1,16 @@
 Lethal Alliance PC - changes
 
+0.3.1
+- Levels run faster: the texture cache keeps 8 entries per slot instead of 1, so a level's
+  textures no longer push each other out and get rebuilt every frame (texture work per second
+  went from about 400 ms to 8 ms).
+- The glow and haze effect is done by Direct3D: the game reads its own picture through a colour
+  palette, and that lookup now runs in the pixel shader instead of copying the picture back to the
+  processor 8 times a frame.
+- Colours in levels are right: the washed-out white haze over everything (Rianna looked
+  see-through) is gone. The PSP keeps the stencil in the picture's alpha, and the haze effect
+  reads it; the stencil value is now written there too.
+
 0.3.0
 - The game now gets past the menu: New Game starts the first level (Coruscant) and you can play.
   The game changes level by restarting itself with the next level's name, which the disc's loader

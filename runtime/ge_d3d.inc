@@ -26,8 +26,9 @@ typedef struct { float x, y, z, w; float r, g, b, a; float u, v, fog, pad; } GdV
 typedef struct {
     int m0[4];      /* tex_on, tfunc, talpha, tdouble */
     int m1[4];      /* fog_on, atest_on, afunc, clear */
-    int m2[4];      /* aref, amask */
+    int m2[4];      /* aref, amask, stencil value into alpha (on, value) */
     float tenv[4], fogc[4], uvxf[4];
+    int m3[4];      /* palette lookup: on, shift, mask, start | target format << 8 */
 } GdConst;
 
 static DWORD g_gd_thread;
@@ -47,19 +48,33 @@ static u64 g_gd_draws;                    /* counts batches drawn: a new picture
 #define GD_VB_BYTES (8u << 20)
 
 static const char *g_gd_hlsl =
-"cbuffer C : register(b0) { int4 m0; int4 m1; int4 m2; float4 tenv; float4 fogc; float4 uvxf; };\n"
-"Texture2D tx : register(t0); SamplerState sm : register(s0);\n"
+"cbuffer C : register(b0) { int4 m0; int4 m1; int4 m2; float4 tenv; float4 fogc; float4 uvxf; int4 m3; };\n"
+"Texture2D tx : register(t0); SamplerState sm : register(s0); Texture2D pal : register(t1);\n"
+/* a render target read as palette indices: rebuild the PSP pixel value, then look it up */
+"float4 depal(float4 t) {\n"
+"  int f = m3.w >> 8; uint v;\n"
+"  if (f == 3) { uint4 q = (uint4)round(t * 255); v = q.r | q.g << 8 | q.b << 16 | q.a << 24; }\n"
+"  else if (f == 0) { uint3 q = (uint3)round(t.rgb * float3(31, 63, 31)); v = q.r | q.g << 5 | q.b << 11; }\n"
+"  else if (f == 1) { uint4 q = (uint4)round(t * float4(31, 31, 31, 1)); v = q.r | q.g << 5 | q.b << 10 | q.a << 15; }\n"
+"  else { uint4 q = (uint4)round(t * 15); v = q.r | q.g << 4 | q.b << 8 | q.a << 12; }\n"
+"  uint i = (((v >> (uint)m3.y) & (uint)m3.z) | ((uint)(m3.w & 31) << 4)) & 511;\n"
+"  return pal.Load(int3(i, 0, 0)); }\n"
 "struct VI { float4 p : POSITION; float4 c : COLOR; float3 t : TEXCOORD0; };\n"
 "struct VO { float4 p : SV_Position; float4 c : COLOR; float3 t : TEXCOORD0; };\n"
 "VO vs(VI i) { VO o; o.p = i.p; o.c = i.c / 255.0; o.t = i.t; return o; }\n"
 "bool cmp(int f, int a, int b) {\n"
 "  if (f == 0) return false; if (f == 1) return true; if (f == 2) return a == b; if (f == 3) return a != b;\n"
 "  if (f == 4) return a < b; if (f == 5) return a <= b; if (f == 6) return a > b; return a >= b; }\n"
-"float4 ps(VO i) : SV_Target {\n"
-"  float4 c = saturate(i.c);\n"
-"  if (m1.w) return c;\n"
+/* two outputs (dual-source blending): o.c0 is stored, its alpha the stencil value when the
+   draw writes the stencil (the PSP keeps the stencil in the picture's alpha); blending
+   uses the draw's own alpha from o.c1 */
+"struct PO { float4 c0 : SV_Target0; float4 c1 : SV_Target1; };\n"
+"PO ps(VO i) {\n"
+"  PO o; float4 c = saturate(i.c);\n"
+"  if (m1.w) { o.c0 = c; o.c1 = c; return o; }\n"
 "  if (m0.x) {\n"
 "    float4 t = tx.Sample(sm, i.t.xy * uvxf.xy + uvxf.zw);\n"
+"    if (m3.x) t = depal(t);\n"
 "    float3 o;\n"
 "    if (m0.y == 0) o = c.rgb * t.rgb;\n"
 "    else if (m0.y == 1) o = m0.z ? lerp(c.rgb, t.rgb, t.a) : t.rgb;\n"
@@ -72,7 +87,9 @@ static const char *g_gd_hlsl =
 "  }\n"
 "  if (m1.x) { float f = saturate(i.t.z); c.rgb = c.rgb * f + fogc.rgb * (1 - f); }\n"
 "  if (m1.y) { int a = (int)(c.a * 255 + 0.5) & m2.y; if (!cmp(m1.z, a, m2.x & m2.y)) discard; }\n"
-"  return c;\n"
+"  o.c0 = c; o.c1 = c;\n"
+"  if (m2.z) o.c0.a = m2.w / 255.0;\n"
+"  return o;\n"
 "}\n"
 /* the final picture onto the window */
 "cbuffer B : register(b0) { float4 rect; float4 uvr; };\n"
@@ -242,8 +259,8 @@ static D3D11_BLEND gd_factor(int k, int is_src, u32 fix, u32 other_fix, int othe
     switch (k) {
     case 0: return is_src ? D3D11_BLEND_DEST_COLOR : D3D11_BLEND_SRC_COLOR;
     case 1: return is_src ? D3D11_BLEND_INV_DEST_COLOR : D3D11_BLEND_INV_SRC_COLOR;
-    case 2: case 6: return D3D11_BLEND_SRC_ALPHA;
-    case 3: case 7: return D3D11_BLEND_INV_SRC_ALPHA;
+    case 2: case 6: return D3D11_BLEND_SRC1_ALPHA;
+    case 3: case 7: return D3D11_BLEND_INV_SRC1_ALPHA;
     case 4: case 8: return D3D11_BLEND_DEST_ALPHA;
     case 5: case 9: return D3D11_BLEND_INV_DEST_ALPHA;
     default:
@@ -347,7 +364,11 @@ static void gd_submit(void)
     k.m0[0] = Q->tex_on; k.m0[1] = Q->tfunc; k.m0[2] = Q->talpha; k.m0[3] = Q->tdouble;
     k.m1[0] = Q->fog_on; k.m1[1] = Q->atest_on; k.m1[2] = Q->afunc; k.m1[3] = Q->clear;
     k.m2[0] = Q->aref; k.m2[1] = Q->amask;
+    /* the stencil's new value goes into alpha too, where the PSP keeps it (zero or replace on pass) */
+    int st_alpha = !Q->clear && Q->stencil_on && (Q->szpass == 1 || Q->szpass == 2) && (Q->amaskw >> 24) != 255;
+    if (st_alpha) { k.m2[2] = 1; k.m2[3] = Q->szpass == 2 ? Q->sref : 0; }
     for (int i = 0; i < 3; i++) { k.tenv[i] = Q->tenv[i] / 255.0f; k.fogc[i] = Q->fogc[i] / 255.0f; }
+    if (Q->tex_on && Q->tex_rt && Q->depal) { k.m3[0] = 1; k.m3[1] = Q->dp_shift; k.m3[2] = Q->dp_mask; k.m3[3] = Q->dp_start | Q->tex_rt->fmt << 8; }
     k.uvxf[0] = Q->uvxf[0]; k.uvxf[1] = Q->uvxf[1]; k.uvxf[2] = Q->uvxf[2]; k.uvxf[3] = Q->uvxf[3];
     if (SUCCEEDED(ID3D11DeviceContext_Map(g_ctx, (ID3D11Resource *)g_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
         memcpy(m.pData, &k, sizeof k);
@@ -377,7 +398,7 @@ static void gd_submit(void)
         if (((Q->rgbmask >> 16) & 255) != 255) wm |= D3D11_COLOR_WRITE_ENABLE_RED;
         if (((Q->rgbmask >> 8) & 255) != 255) wm |= D3D11_COLOR_WRITE_ENABLE_GREEN;
         if ((Q->rgbmask & 255) != 255) wm |= D3D11_COLOR_WRITE_ENABLE_BLUE;
-        if (!Q->stencil_on && (Q->amaskw >> 24) != 255) wm |= D3D11_COLOR_WRITE_ENABLE_ALPHA;
+        if ((!Q->stencil_on || k.m2[2]) && (Q->amaskw >> 24) != 255) wm |= D3D11_COLOR_WRITE_ENABLE_ALPHA;
     }
     rb->RenderTargetWriteMask = wm;
     rb->SrcBlendAlpha = D3D11_BLEND_ONE; rb->DestBlendAlpha = D3D11_BLEND_ZERO; rb->BlendOpAlpha = D3D11_BLEND_OP_ADD;
@@ -446,9 +467,11 @@ static void gd_submit(void)
     ID3D11DeviceContext_VSSetShader(g_ctx, g_vs, NULL, 0);
     ID3D11DeviceContext_PSSetShader(g_ctx, g_ps, NULL, 0);
     ID3D11DeviceContext_PSSetConstantBuffers(g_ctx, 0, 1, &g_cb);
-    ID3D11DeviceContext_PSSetShaderResources(g_ctx, 0, 1, &srv);
+    ID3D11ShaderResourceView *srvs[2] = {srv, k.m3[0] && Q->gd_pal ? ((GdTex *)Q->gd_pal)->srv : NULL};
+    ID3D11DeviceContext_PSSetShaderResources(g_ctx, 0, 2, srvs);
     int si = (Q->tex_linear ? 1 : 0) | (Q->clamp_u ? 2 : 0) | (Q->clamp_v ? 4 : 0);
     if (Q->tex_rt) si |= 6;
+    if (k.m3[0]) si &= ~1;                    /* indices can't be blended: read single pixels */
     ID3D11DeviceContext_PSSetSamplers(g_ctx, 0, 1, &g_samp[si]);
     ID3D11DeviceContext_Draw(g_ctx, (UINT)n, first);
     g->snap_stale = 1;

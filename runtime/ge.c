@@ -261,8 +261,13 @@ static u32 rel_addr(u32 data) { return (((base_reg << 8) & 0x0F000000u) | (data 
 typedef struct { u64 key, hash; int w, h; u32 *px; u64 used; u64 seen_list, seen_epoch; struct GdTex *gd; } TexEntry;
 /* bumped by anything that can change memory while a list runs: block copies, palette loads, GE interrupts */
 static u64 g_mem_epoch = 1;
-#define TEX_CACHE 512
-static TexEntry g_tex[TEX_CACHE];
+/* 8 ways per set, least recently used goes: a level's few hundred textures (and the same
+   picture with different palettes) live side by side instead of pushing each other out */
+#define TEX_WAYS 8
+#define TEX_SETS 256
+static TexEntry g_tex[TEX_SETS * TEX_WAYS];
+static u64 g_clut_hash;               /* fingerprint of the palette, taken when it is loaded */
+static u64 g_tex_tick;
 
 static u64 hash_bytes(const u8 *p, size_t n)
 {
@@ -339,7 +344,7 @@ static void decode_dxt(u32 addr, int w, int h, int bufw, int kind, u32 *out)
         }
 }
 
-u64 g_perf_tex_us, g_perf_vtx_us;
+u64 g_perf_tex_us, g_perf_vtx_us, g_tex_fast, g_tex_hash, g_tex_hashbytes, g_tex_decode, g_tex_decodepx;
 static TexEntry *get_texture_inner(void);
 static TexEntry *get_texture(void) { u64 t0 = now_us(); TexEntry *e = get_texture_inner(); g_perf_tex_us += now_us() - t0; return e; }
 static TexEntry *get_texture_inner(void)
@@ -357,18 +362,33 @@ static TexEntry *get_texture_inner(void)
     /* a texture inside a framebuffer the GE draws to: bring VRAM up to date first */
     if ((addr & 0x1F000000u) == 0x04000000u) sync_targets_overlapping(addr, addr + bytes, 1);
     u64 key = (u64)addr | ((u64)fmt << 32) | ((u64)w << 36) | ((u64)h << 46) | ((u64)swz << 56);
-    TexEntry *seen = &g_tex[(key ^ (key >> 17)) % TEX_CACHE];
+    if (fmt >= 4 && fmt <= 7) key ^= (g_clut_hash + cmd[0xC5]) * 0x9E3779B97F4A7C15ull;   /* palette is part of the texture */
+    TexEntry *set = &g_tex[((key ^ (key >> 23) ^ (key >> 41)) % TEX_SETS) * TEX_WAYS];
+    TexEntry *slot = NULL;
+    for (int i = 0; i < TEX_WAYS; i++)
+        if (set[i].px && set[i].key == key && set[i].w == w && set[i].h == h) { slot = &set[i]; break; }
+    g_tex_tick++;
     /* already checked in this list run, and nothing could have changed it since: no need to hash again */
-    if ((addr & 0x1F000000u) != 0x04000000u && seen->px && seen->key == key && seen->w == w && seen->h == h &&
-        seen->seen_list == g_list_serial && seen->seen_epoch == g_mem_epoch) { seen->used = g_frame; return seen; }
+    if (slot && (addr & 0x1F000000u) != 0x04000000u && slot->seen_list == g_list_serial && slot->seen_epoch == g_mem_epoch) {
+        slot->used = g_tex_tick; g_tex_fast++; return slot;
+    }
+    g_tex_hash++; g_tex_hashbytes += bytes;
     u64 hash = hash_bytes(PTR(addr), bytes);
-    if (fmt >= 4 && fmt <= 7) hash ^= hash_bytes((u8 *)clut, (size_t)(clut_loaded_bytes ? clut_loaded_bytes : 64)) * 31 + cmd[0xC5];
-    TexEntry *slot = &g_tex[(key ^ (key >> 17)) % TEX_CACHE];
-    slot->seen_list = g_list_serial; slot->seen_epoch = g_mem_epoch;
-    if (slot->px && slot->key == key && slot->hash == hash && slot->w == w && slot->h == h) { slot->used = g_frame; return slot; }
+    if (slot && slot->hash == hash) { slot->seen_list = g_list_serial; slot->seen_epoch = g_mem_epoch; slot->used = g_tex_tick; return slot; }
+    if (!slot) {                                 /* a new texture: take the free or least recently used way */
+        slot = &set[0];
+        for (int i = 0; i < TEX_WAYS; i++) {
+            if (!set[i].px) { slot = &set[i]; break; }
+            if (set[i].used < slot->used) slot = &set[i];
+        }
+    }
     defer_free(slot->px);                        /* queued draws may still sample it: freed at the next flush */
     if (slot->gd) { ge_flush_r(6); gd_tex_free(slot->gd); slot->gd = NULL; }
-    slot->key = key; slot->hash = hash; slot->w = w; slot->h = h; slot->used = g_frame;
+    slot->key = key; slot->hash = hash; slot->w = w; slot->h = h; slot->used = g_tex_tick;
+    slot->seen_list = g_list_serial; slot->seen_epoch = g_mem_epoch;
+    g_tex_decode++; g_tex_decodepx += (u64)w * h;
+    { static int nlog; if (getenv("NATIVE_LOG_TEX") && w * h >= 65536 && nlog < 200) { nlog++;
+        rt_log("tex decode %08X fmt %d %dx%d bufw %d swz %d bytes %u list %llu", addr, fmt, w, h, bufw, swz, bytes, (unsigned long long)g_list_serial); } }
     slot->px = malloc((size_t)w * h * 4);
     u32 *o = slot->px;
     if (fmt >= 8) { memset(o, 0, (size_t)w * h * 4); decode_dxt(addr, w, h, bufw, fmt, o); return slot; }
@@ -678,6 +698,8 @@ typedef struct {
     Target *tex_rt;                  /* Direct3D: texture is this render target */
     void *gd_tex;                    /* Direct3D: the texture */
     float uvxf[4];                   /* Direct3D: texture coordinate scale and offset */
+    int depal, dp_shift, dp_mask, dp_start;   /* Direct3D: render target read through the palette */
+    void *gd_pal;                    /* Direct3D: that palette */
 } Raster;
 
 static Raster R;
@@ -1053,20 +1075,39 @@ static void tri3d(Vtx a, Vtx b, Vtx c, int through)
 
 /* Direct3D: a texture that is (part of) a render target of the same pixel format is sampled
    straight from the target, at full resolution, without going through VRAM. */
-static Target *texture_target(float *uvxf)
+/* The loaded palette as a 512x1 Direct3D texture, entry i at x = i; kept by fingerprint */
+static void *gd_palette(void)
+{
+    static struct { u64 key; struct GdTex *gd; } cache[32];
+    static int next;
+    int cf = cmd[0xC5] & 3;
+    u64 key = g_clut_hash * 4 + (u64)cf + 1;
+    for (int i = 0; i < 32; i++) if (cache[i].gd && cache[i].key == key) return cache[i].gd;
+    u32 pal[512];
+    for (int i = 0; i < 512; i++) pal[i] = cf == 3 ? fb_to_argb(clut[i & 255], 3) : fb_to_argb(((u16 *)clut)[i], cf);
+    int k = next++ & 31;
+    if (cache[k].gd) { ge_flush_r(6); gd_tex_free(cache[k].gd); }
+    cache[k].key = key; cache[k].gd = gd_tex_new(512, 1, pal);
+    return cache[k].gd;
+}
+
+static Target *texture_target(float *uvxf, int *depal)
 {
     u32 addr = (cmd[0xA0] & 0xFFFFF0) | ((cmd[0xA8] << 8) & 0x0F000000u);
     if ((addr & 0x1F000000u) != 0x04000000u) return NULL;
     addr = 0x04000000u | (addr & 0x1FFFFF);
     int fmt = cmd[0xC3] & 15, bufw = cmd[0xA8] & 0x7FF;
-    if (fmt > 3 || (cmd[0xC2] & 1)) return NULL;          /* palette, compressed or swizzled */
+    /* a target read with 16- or 32-bit palette indices (colour filters): the lookup happens in
+       the pixel shader, the picture stays in Direct3D */
+    *depal = fmt == 6 || fmt == 7;
+    if ((fmt > 3 && !*depal) || (cmd[0xC2] & 1)) return NULL;   /* other palette formats, compressed or swizzled */
     /* targets can overlap (two halves of one buffer): the one starting at the address wins */
     for (int pass = 0; pass < 2; pass++)
     for (int i = 0; i < MAX_TARGETS; i++) {
         Target *t = &g_rt[i];
         if (!t->color || !t->gd || addr < t->addr || addr >= t->addr + target_bytes(t)) continue;
         if (pass == 0 && addr != t->addr) continue;
-        if (bpp_of_fb(t->fmt) != (fmt == 3 ? 4 : 2) || bufw != t->stride) continue;
+        if (bpp_of_fb(t->fmt) != (fmt == 3 || fmt == 7 ? 4 : 2) || bufw != t->stride) continue;
         u32 px = (addr - t->addr) / (u32)bpp_of_fb(t->fmt);
         int ox = (int)(px % (u32)t->stride), oy = (int)(px / (u32)t->stride);
         int tw = 1 << (cmd[0xB8] & 15), th = 1 << ((cmd[0xB8] >> 8) & 15);
@@ -1092,11 +1133,22 @@ static void setup_raster(void)
     R.clear_bits = (cmd[0xD3] >> 8) & 7;
     R.tex_on = (cmd[0x1E] & 1) && !R.clear;
     if (R.tex_on) {
-        R.tex_rt = NULL; R.gd_tex = NULL;
+        R.tex_rt = NULL; R.gd_tex = NULL; R.depal = 0; R.gd_pal = NULL;
         R.uvxf[0] = R.uvxf[1] = 1; R.uvxf[2] = R.uvxf[3] = 0;
-        Target *tt = g_gd ? texture_target(R.uvxf) : NULL;
+        int depal = 0;
+        Target *tt = g_gd ? texture_target(R.uvxf, &depal) : NULL;
         if (tt) {
             R.tex_rt = tt; R.tex = NULL;
+            if (depal) {
+                u32 f = cmd[0xC5];
+                R.depal = 1; R.dp_shift = (f >> 2) & 31; R.dp_mask = (f >> 8) & 0xFF; R.dp_start = (f >> 16) & 31;
+                R.gd_pal = gd_palette();
+                { static int nl; if (getenv("NATIVE_LOG_TEX") && nl < 60) { nl++;
+                    rt_log("depal: tex %08X fmt %d tgt %08X(fmt %d) -> draw %08X | shift %d mask %02X start %d clutfmt %d clut[0..3] %08X %08X %08X %08X clut[255] %08X | blend %d %d/%d eq %d fix %06X %06X tfunc %d talpha %d rgbmask %06X",
+                        (cmd[0xA0] & 0xFFFFF0) | ((cmd[0xA8] << 8) & 0x0F000000u), cmd[0xC3] & 15, tt->addr, tt->fmt, R.t->addr,
+                        R.dp_shift, R.dp_mask, R.dp_start, f & 3, clut[0], clut[1], clut[2], clut[3], clut[255],
+                        cmd[0x21] & 1, cmd[0xDF] & 15, (cmd[0xDF] >> 4) & 15, (cmd[0xDF] >> 8) & 7, cmd[0xE0] & 0xFFFFFF, cmd[0xE1] & 0xFFFFFF, cmd[0xC9] & 7, (cmd[0xC9] >> 8) & 1, cmd[0xE8] & 0xFFFFFF); } }
+            }
             R.tex_w = 1 << (cmd[0xB8] & 15); R.tex_h = 1 << ((cmd[0xB8] >> 8) & 15);
         } else {
             TexEntry *te = get_texture();
@@ -1162,6 +1214,10 @@ static void do_prim(u32 data)
                R.blend_on, cmd[0xDF],
                f24(cmd[0x42]), f24(cmd[0x43]), f24(cmd[0x45]), f24(cmd[0x46]),
                (cmd[0x4C] & 0xFFFF) / 16.0, (cmd[0x4D] & 0xFFFF) / 16.0);
+        rt_log("   state: stencil %d func %06X ops %06X | amaskw %02X rgbmask %06X | atest %d %06X | z %d func %d zwrite %d | fog %d | tfunc %d talpha %d | fix %06X %06X | mat %06X amb %08X | depal %d",
+               cmd[0x24] & 1, cmd[0xDC] & 0xFFFFFF, cmd[0xDD] & 0xFFFFFF, cmd[0xE9] & 255, cmd[0xE8] & 0xFFFFFF,
+               cmd[0x22] & 1, cmd[0xDB] & 0xFFFFFF, cmd[0x23] & 1, cmd[0xDE] & 7, !(cmd[0xE7] & 1), cmd[0x1F] & 1,
+               cmd[0xC9] & 7, (cmd[0xC9] >> 8) & 1, cmd[0xE0] & 0xFFFFFF, cmd[0xE1] & 0xFFFFFF, cmd[0x53] & 0xFFFFFF, (cmd[0x55] & 0xFFFFFF) | (cmd[0x58] & 255) << 24, R.depal);
         if (!through && type == 6) {
             const float *q = (const float *)PTR(vaddr + (u32)f.po);
             if (f.pfmt == 3 && !idxfmt) rt_log("   raw pos v0 %.3f %.3f %.3f  v1 %.3f %.3f %.3f",
@@ -1304,9 +1360,9 @@ static void run_list_inner(GeList *L)
             int bytes = (int)(d & 0x7F) * 32;
             if (bytes > (int)sizeof clut) bytes = sizeof clut;
             if ((ca & 0x1F000000u) == 0x04000000u) ge_flush_r(12);
-            g_mem_epoch++;
             if (ca) memcpy(clut, PTR(ca), (size_t)bytes);
             clut_loaded_bytes = bytes;
+            g_clut_hash = hash_bytes((u8 *)clut, (size_t)(bytes ? bytes : 64)) ^ (u64)bytes;
             break;
         }
         case 0xEA: do_transfer(); break;
