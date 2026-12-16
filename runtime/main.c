@@ -247,6 +247,9 @@ void debug_watch_range(u32 guest, u32 len)
     rt_log("watch: guarding guest %08X..%08X", guest, guest + len);
 }
 
+static int g_last_chance;
+static LONG WINAPI on_crash(EXCEPTION_POINTERS *e);
+static LONG WINAPI on_last_chance(EXCEPTION_POINTERS *e) { g_last_chance = 1; return on_crash(e); }
 static LONG WINAPI on_crash(EXCEPTION_POINTERS *e)
 {
     DWORD code = e->ExceptionRecord->ExceptionCode;
@@ -292,6 +295,10 @@ static LONG WINAPI on_crash(EXCEPTION_POINTERS *e)
     if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION &&
         code != EXCEPTION_STACK_OVERFLOW && code != EXCEPTION_INT_DIVIDE_BY_ZERO)
         return EXCEPTION_CONTINUE_SEARCH;
+    /* Outside our own code (a Windows driver, say), the code there may handle it itself: let it.
+       If nobody does, the unhandled-exception filter calls us again, with g_last_chance set. */
+    u8 *pc = (u8 *)e->ExceptionRecord->ExceptionAddress;
+    if (!g_last_chance && !(pc >= g_image_lo && pc < g_image_hi)) return EXCEPTION_CONTINUE_SEARCH;
     u8 *at = (u8 *)e->ExceptionRecord->ExceptionInformation[1];
     rt_log("crash %08lX at host %p; data address %p (guest %08llX)", code,
            e->ExceptionRecord->ExceptionAddress, at,
@@ -449,6 +456,7 @@ int main(int argc, char **argv)
     if (slash) *slash = 0;
     timeBeginPeriod(1);
     AddVectoredExceptionHandler(1, on_crash);
+    SetUnhandledExceptionFilter(on_last_chance);
     memory_init();
     settings_load();
     for (int i = 1; i < argc; i++) {

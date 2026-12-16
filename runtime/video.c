@@ -314,7 +314,7 @@ static HWAVEOUT g_wave;
 static HANDLE g_aevent, g_athread;
 static volatile int g_audio_quit;
 #define ABUF 1024
-#define NBUF 4
+#define NBUF 8                      /* 8 x 1024 samples: about 190 ms of slack when a frame is slow */
 
 void audio_submit(int ch, const s16 *st, int n, int lvol, int rvol)
 {
@@ -340,7 +340,7 @@ int audio_queued(int ch)
 static DWORD WINAPI audio_thread(void *arg)
 {
     static s16 bufs[NBUF][ABUF * 2];
-    WAVEHDR hdr[NBUF];
+    static WAVEHDR hdr[NBUF];            /* Windows reads these until the device is reset: never on a stack */
     memset(hdr, 0, sizeof hdr);
     for (int i = 0; i < NBUF; i++) {
         hdr[i].lpData = (LPSTR)bufs[i];
@@ -398,7 +398,7 @@ void audio_init(void)
 
 void rt_shutdown(void)
 {
+    /* The buffer headers are static, so Windows may go on reading them while the process ends:
+       nothing to wait for here (waiting could hang on a lock the stopped game thread holds). */
     g_audio_quit = 1;
-    if (g_athread) { SetEvent(g_aevent); WaitForSingleObject(g_athread, 500); }
-    if (g_wave) waveOutReset(g_wave);
 }

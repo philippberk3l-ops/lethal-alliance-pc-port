@@ -77,7 +77,12 @@ static void perf_report(void)
     if (now - t0 < 5000000) return;
     double sec = (now - t0) / 1e6;
     u64 other = (now - t0) - g_perf_ge - g_perf_present - g_perf_idle - g_perf_sas;
-    rt_log("perf: %.1f Mpixels/s, %.0f draws/s", g_perf_pixels / sec / 1e6, g_perf_prims / sec); g_perf_pixels = g_perf_prims = 0;
+    { extern u64 g_perf_flushes, g_perf_flush_us, g_perf_jobs;
+      rt_log("perf: %.1f Mpixels/s, %.0f draws/s, %.0f flushes/s (%.0f jobs each), drawing %.0f ms/s", g_perf_pixels / sec / 1e6, g_perf_prims / sec,
+             g_perf_flushes / sec, g_perf_flushes ? (double)g_perf_jobs / g_perf_flushes : 0, g_perf_flush_us / sec / 1000);
+      g_perf_pixels = g_perf_prims = 0; g_perf_flushes = g_perf_flush_us = g_perf_jobs = 0;
+      { extern u64 g_flush_why[64]; char b[256]; int o = 0; for (int i = 0; i < 64; i++) if (g_flush_why[i]) { o += snprintf(b + o, sizeof b - o, " %d:%llu", i, (unsigned long long)g_flush_why[i]); g_flush_why[i] = 0; } rt_log("flush reasons:%s", b); }
+      { extern u64 g_perf_tex_us, g_perf_vtx_us; rt_log("GE prep: textures %.0f ms/s, vertices %.0f ms/s", g_perf_tex_us / sec / 1000, g_perf_vtx_us / sec / 1000); g_perf_tex_us = g_perf_vtx_us = 0; } }
     rt_log("perf: %.0f vblank/s, %.0f game frames/s | per second: GE %.0f ms (VRAM checks %.0f), present %.0f ms, sas %.0f ms, idle %.0f ms, game code+rest %.0f ms",
            (vblanks - vb0) / sec, g_perf_flips / sec, g_perf_ge / sec / 1000, g_perf_check / sec / 1000,
            g_perf_present / sec / 1000, g_perf_sas / sec / 1000, g_perf_idle / sec / 1000, other / sec / 1000);

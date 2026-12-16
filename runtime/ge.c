@@ -13,6 +13,8 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <float.h>
+#include <stdint.h>
+#include <windows.h>
 
 #define A(n) (c->r[4 + (n)])
 
@@ -38,6 +40,7 @@ typedef struct {
     u64 last_used;
     u64 vhash;                       /* VRAM contents as last seen or written by the GE */
     u64 checked, touched;            /* list run in which it was last checked / drawn to */
+    int queued;                      /* has draws waiting in the queue */
 } Target;
 
 #define MAX_TARGETS 24
@@ -49,6 +52,12 @@ static u64 g_frame_dummy;
 static u64 g_prims, g_lists_run;
 static u64 g_list_serial = 1;        /* counts display-list runs */
 u32 g_ge_fb, g_ge_fb_stride;
+
+static void ge_flush(void);
+static void ge_flush_r(int why);
+static void *g_defer[4096];
+static int g_ndefer;
+static void defer_free(void *p) { if (!p) return; if (g_ndefer == 4096) ge_flush_r(6); g_defer[g_ndefer++] = p; }
 
 static int bpp_of_fb(int fmt) { return fmt == 3 ? 4 : 2; }
 
@@ -110,6 +119,7 @@ static void vram_to_target(Target *t)
 /* If the game changed this target's VRAM since the GE last saw it, take the game's version. */
 static void target_check(Target *t)
 {
+    ge_flush_r(1);
     u64 t0 = now_us();
     if (vram_hash(t) != t->vhash) vram_to_target(t);
     g_perf_check += now_us() - t0;
@@ -125,8 +135,13 @@ static Target *find_target(u32 addr)
 /* Any target whose VRAM range overlaps [lo, hi). */
 static void sync_targets_overlapping(u32 lo, u32 hi, int to_vram)
 {
+    hi = (0x04000000u | (lo & 0x1FFFFF)) + (hi - lo);
     lo = 0x04000000u | (lo & 0x1FFFFF);
-    hi = lo + (hi - lo);
+    /* only finish the queue when queued draws write to this memory */
+    for (int i = 0; i < MAX_TARGETS; i++) {
+        Target *t = &g_rt[i];
+        if (t->color && t->queued && lo < t->addr + target_bytes(t) && t->addr < hi) { ge_flush_r(2); break; }
+    }
     for (int i = 0; i < MAX_TARGETS; i++) {
         Target *t = &g_rt[i];
         if (!t->color) continue;
@@ -142,6 +157,7 @@ static Target *get_target(u32 addr, int stride, int fmt)
     addr = 0x04000000u | (addr & 0x1FFFFF);
     Target *t = find_target(addr);
     if (t && t->stride == stride && t->fmt == fmt && t->s == g_set.scale) { t->last_used = g_frame; return t; }
+    ge_flush_r(3);                                  /* queued draws may still use the target being replaced */
     if (!t) {
         Target *old = NULL;
         for (int i = 0; i < MAX_TARGETS; i++) {
@@ -169,6 +185,7 @@ static Target *get_target(u32 addr, int stride, int fmt)
 /* Test runs: save every render target's high-resolution copy as a BMP. */
 void ge_dump_targets(void)
 {
+    ge_flush_r(4);
     for (int i = 0; i < MAX_TARGETS; i++) {
         Target *t = &g_rt[i];
         if (!t->color) continue;
@@ -208,7 +225,9 @@ static u32 rel_addr(u32 data) { return (((base_reg << 8) & 0x0F000000u) | (data 
 
 /* ------------------------------------------------------------------ textures */
 
-typedef struct { u64 key, hash; int w, h; u32 *px; u64 used; } TexEntry;
+typedef struct { u64 key, hash; int w, h; u32 *px; u64 used; u64 seen_list, seen_epoch; } TexEntry;
+/* bumped by anything that can change memory while a list runs: block copies, palette loads, GE interrupts */
+static u64 g_mem_epoch = 1;
 #define TEX_CACHE 512
 static TexEntry g_tex[TEX_CACHE];
 
@@ -287,7 +306,10 @@ static void decode_dxt(u32 addr, int w, int h, int bufw, int kind, u32 *out)
         }
 }
 
-static TexEntry *get_texture(void)
+u64 g_perf_tex_us, g_perf_vtx_us;
+static TexEntry *get_texture_inner(void);
+static TexEntry *get_texture(void) { u64 t0 = now_us(); TexEntry *e = get_texture_inner(); g_perf_tex_us += now_us() - t0; return e; }
+static TexEntry *get_texture_inner(void)
 {
     u32 addr = (cmd[0xA0] & 0xFFFFF0) | ((cmd[0xA8] << 8) & 0x0F000000u);
     int bufw = cmd[0xA8] & 0x7FF;
@@ -302,11 +324,16 @@ static TexEntry *get_texture(void)
     /* a texture inside a framebuffer the GE draws to: bring VRAM up to date first */
     if ((addr & 0x1F000000u) == 0x04000000u) sync_targets_overlapping(addr, addr + bytes, 1);
     u64 key = (u64)addr | ((u64)fmt << 32) | ((u64)w << 36) | ((u64)h << 46) | ((u64)swz << 56);
+    TexEntry *seen = &g_tex[(key ^ (key >> 17)) % TEX_CACHE];
+    /* already checked in this list run, and nothing could have changed it since: no need to hash again */
+    if ((addr & 0x1F000000u) != 0x04000000u && seen->px && seen->key == key && seen->w == w && seen->h == h &&
+        seen->seen_list == g_list_serial && seen->seen_epoch == g_mem_epoch) { seen->used = g_frame; return seen; }
     u64 hash = hash_bytes(PTR(addr), bytes);
     if (fmt >= 4 && fmt <= 7) hash ^= hash_bytes((u8 *)clut, (size_t)(clut_loaded_bytes ? clut_loaded_bytes : 64)) * 31 + cmd[0xC5];
     TexEntry *slot = &g_tex[(key ^ (key >> 17)) % TEX_CACHE];
+    slot->seen_list = g_list_serial; slot->seen_epoch = g_mem_epoch;
     if (slot->px && slot->key == key && slot->hash == hash && slot->w == w && slot->h == h) { slot->used = g_frame; return slot; }
-    free(slot->px);
+    defer_free(slot->px);                        /* queued draws may still sample it: freed at the next flush */
     slot->key = key; slot->hash = hash; slot->w = w; slot->h = h; slot->used = g_frame;
     slot->px = malloc((size_t)w * h * 4);
     u32 *o = slot->px;
@@ -613,26 +640,27 @@ typedef struct {
     int sx0, sy0, sx1, sy1;          /* scissor, high-res pixels, inclusive */
     int flat;
     int colortest_on;
+    int cull_on, cull_cw;
 } Raster;
 
 static Raster R;
 
-static u32 sample_tex(float u, float v)
+static u32 sample_tex(const Raster *Q, float u, float v)
 {
-    int w = R.tex_w, h = R.tex_h;
+    int w = Q->tex_w, h = Q->tex_h;
     float fu = u * w - 0.5f, fv = v * h - 0.5f;
-    if (!R.tex_linear) {
+    if (!Q->tex_linear) {
         int x = (int)floorf(u * w), y = (int)floorf(v * h);
-        x = R.clamp_u ? clampi(x, 0, w - 1) : x & (w - 1);
-        y = R.clamp_v ? clampi(y, 0, h - 1) : y & (h - 1);
-        return R.tex[y * w + x];
+        x = Q->clamp_u ? clampi(x, 0, w - 1) : x & (w - 1);
+        y = Q->clamp_v ? clampi(y, 0, h - 1) : y & (h - 1);
+        return Q->tex[y * w + x];
     }
     int x0 = (int)floorf(fu), y0 = (int)floorf(fv);
     int fx = (int)((fu - x0) * 256), fy = (int)((fv - y0) * 256);
     int x1 = x0 + 1, y1 = y0 + 1;
-    if (R.clamp_u) { x0 = clampi(x0, 0, w - 1); x1 = clampi(x1, 0, w - 1); } else { x0 &= w - 1; x1 &= w - 1; }
-    if (R.clamp_v) { y0 = clampi(y0, 0, h - 1); y1 = clampi(y1, 0, h - 1); } else { y0 &= h - 1; y1 &= h - 1; }
-    u32 a = R.tex[y0 * w + x0], b = R.tex[y0 * w + x1], c2 = R.tex[y1 * w + x0], d = R.tex[y1 * w + x1];
+    if (Q->clamp_u) { x0 = clampi(x0, 0, w - 1); x1 = clampi(x1, 0, w - 1); } else { x0 &= w - 1; x1 &= w - 1; }
+    if (Q->clamp_v) { y0 = clampi(y0, 0, h - 1); y1 = clampi(y1, 0, h - 1); } else { y0 &= h - 1; y1 &= h - 1; }
+    u32 a = Q->tex[y0 * w + x0], b = Q->tex[y0 * w + x1], c2 = Q->tex[y1 * w + x0], d = Q->tex[y1 * w + x1];
     u32 out = 0;
     for (int sh = 0; sh < 32; sh += 8) {
         int ca = (a >> sh) & 255, cb = (b >> sh) & 255, cc = (c2 >> sh) & 255, cd = (d >> sh) & 255;
@@ -642,13 +670,13 @@ static u32 sample_tex(float u, float v)
     return out;
 }
 
-static void stencil_op(int op, u32 *px)
+static void stencil_op(const Raster *Q, int op, u32 *px)
 {
     u32 st = *px >> 24;
     switch (op) {
     case 0: return;                          /* keep */
     case 1: st = 0; break;
-    case 2: st = (u32)R.sref; break;
+    case 2: st = (u32)Q->sref; break;
     case 3: st = ~st & 255; break;
     case 4: st = st < 255 ? st + 1 : 255; break;
     case 5: st = st ? st - 1 : 0; break;
@@ -657,73 +685,72 @@ static void stencil_op(int op, u32 *px)
 }
 
 /* Write a pixel through to VRAM when it is the centre sample of its high-resolution block. */
-static inline void write_through(int x, int y, u32 col)
+static inline void write_through(const Raster *Q, int x, int y, u32 col)
 {
-    Target *t = R.t;
+    Target *t = Q->t;
     int s = t->s, h = s >> 1;
     if (x % s != h || y % s != h) return;
     u32 a = t->addr + (u32)(((y / s) * t->stride + x / s) * bpp_of_fb(t->fmt));
     if (t->fmt == 3) SW(a, argb_to_fb(col, 3)); else SH(a, (u16)argb_to_fb(col, t->fmt));
 }
 
-static void shade_pixel(int x, int y, float z, float r, float g, float b, float a, float u, float v, float fog)
+static inline void shade_pixel(const Raster *Q, int x, int y, float z, float r, float g, float b, float a, float u, float v, float fog)
 {
-    g_perf_pixels++;
-    Target *t = R.t;
+    Target *t = Q->t;
     int W = t->w * t->s;
     u32 *px = &t->color[y * W + x];
     u16 *dp = &t->depth[y * W + x];
     u16 zi = (u16)clampi((int)z, 0, 65535);
     int c[4] = {clampi((int)r, 0, 255), clampi((int)g, 0, 255), clampi((int)b, 0, 255), clampi((int)a, 0, 255)};
-    if (R.clear) {
+    if (Q->clear) {
         u32 col = (u32)c[3] << 24 | (u32)c[0] << 16 | (u32)c[1] << 8 | (u32)c[2];
         u32 keep = 0;
-        if (!(R.clear_bits & 1)) keep |= 0x00FFFFFF;
-        if (!(R.clear_bits & 2)) keep |= 0xFF000000;
+        if (!(Q->clear_bits & 1)) keep |= 0x00FFFFFF;
+        if (!(Q->clear_bits & 2)) keep |= 0xFF000000;
         *px = (*px & keep) | (col & ~keep);
-        write_through(x, y, *px);
-        if (R.clear_bits & 4) *dp = zi;
+        write_through(Q, x, y, *px);
+        if (Q->clear_bits & 4) *dp = zi;
         return;
     }
-    if (R.tex_on) {
-        u32 tc = sample_tex(u, v);
+    if (Q->tex_on) {
+        u32 tc = sample_tex(Q, u, v);
         int ta = (int)(tc >> 24), tr = (tc >> 16) & 255, tg = (tc >> 8) & 255, tb = tc & 255;
         int tcol[3] = {tr, tg, tb};
         for (int k = 0; k < 3; k++) {
-            switch (R.tfunc) {
+            switch (Q->tfunc) {
             case 0: c[k] = c[k] * tcol[k] / 255; break;
-            case 1: c[k] = R.talpha ? (c[k] * (255 - ta) + tcol[k] * ta) / 255 : tcol[k]; break;
-            case 2: c[k] = (c[k] * (255 - tcol[k]) + (int)R.tenv[k] * tcol[k]) / 255; break;
+            case 1: c[k] = Q->talpha ? (c[k] * (255 - ta) + tcol[k] * ta) / 255 : tcol[k]; break;
+            case 2: c[k] = (c[k] * (255 - tcol[k]) + (int)Q->tenv[k] * tcol[k]) / 255; break;
             case 3: c[k] = tcol[k]; break;
             default: c[k] = c[k] + tcol[k]; break;
             }
-            if (R.tdouble) c[k] *= 2;
+            if (Q->tdouble) c[k] *= 2;
             if (c[k] > 255) c[k] = 255;
         }
-        if (R.talpha) {
-            if (R.tfunc == 0 || R.tfunc == 2 || R.tfunc == 4) c[3] = c[3] * ta / 255;
-            else if (R.tfunc == 3) c[3] = ta;
+        if (Q->talpha) {
+            if (Q->tfunc == 0 || Q->tfunc == 2 || Q->tfunc == 4) c[3] = c[3] * ta / 255;
+            else if (Q->tfunc == 3) c[3] = ta;
         }
     }
-    if (R.fog_on && fog < 1.0f) {
-        for (int k = 0; k < 3; k++) c[k] = (int)(c[k] * fog + R.fogc[k] * (1.0f - fog));
+    if (Q->fog_on && fog < 1.0f) {
+        for (int k = 0; k < 3; k++) c[k] = (int)(c[k] * fog + Q->fogc[k] * (1.0f - fog));
     }
-    if (R.atest_on && !atest(R.afunc, c[3] & R.amask, R.aref & R.amask)) return;
-    if (R.stencil_on) {
-        int st = (int)(*px >> 24) & R.smask, ref = R.sref & R.smask;
-        if (!atest(R.sfunc, ref, st)) { stencil_op(R.sfail, px); write_through(x, y, *px); return; }
+    if (Q->atest_on && !atest(Q->afunc, c[3] & Q->amask, Q->aref & Q->amask)) return;
+    if (Q->stencil_on) {
+        int st = (int)(*px >> 24) & Q->smask, ref = Q->sref & Q->smask;
+        if (!atest(Q->sfunc, ref, st)) { stencil_op(Q, Q->sfail, px); write_through(Q, x, y, *px); return; }
     }
-    if (R.ztest_on && !ztest(R.zfunc, zi, *dp)) { if (R.stencil_on) { stencil_op(R.szfail, px); write_through(x, y, *px); } return; }
-    if (R.stencil_on) stencil_op(R.szpass, px);
+    if (Q->ztest_on && !ztest(Q->zfunc, zi, *dp)) { if (Q->stencil_on) { stencil_op(Q, Q->szfail, px); write_through(Q, x, y, *px); } return; }
+    if (Q->stencil_on) stencil_op(Q, Q->szpass, px);
     u32 dst = *px;
     int d[4] = {(int)((dst >> 16) & 255), (int)((dst >> 8) & 255), (int)(dst & 255), (int)(dst >> 24)};
-    if (R.blend_on) {
+    if (Q->blend_on) {
         int sf[3], df[3];
-        blend_factor(R.bsrc, 1, c, d, R.fixa, sf);
-        blend_factor(R.bdst, 0, c, d, R.fixb, df);
+        blend_factor(Q->bsrc, 1, c, d, Q->fixa, sf);
+        blend_factor(Q->bdst, 0, c, d, Q->fixb, df);
         for (int k = 0; k < 3; k++) {
             int s = c[k] * sf[k] / 255, dd = d[k] * df[k] / 255, o;
-            switch (R.beq) {
+            switch (Q->beq) {
             case 0: o = s + dd; break;
             case 1: o = s - dd; break;
             case 2: o = dd - s; break;
@@ -735,32 +762,34 @@ static void shade_pixel(int x, int y, float z, float r, float g, float b, float 
         }
     }
     u32 out = (u32)c[0] << 16 | (u32)c[1] << 8 | (u32)c[2];
-    u32 keep = R.rgbmask;
-    if (R.stencil_on) out |= dst & 0xFF000000u;           /* alpha holds the stencil */
+    u32 keep = Q->rgbmask;
+    if (Q->stencil_on) out |= dst & 0xFF000000u;           /* alpha holds the stencil */
     else out |= (u32)c[3] << 24;
-    keep |= R.stencil_on ? 0xFF000000u : R.amaskw;
+    keep |= Q->stencil_on ? 0xFF000000u : Q->amaskw;
     *px = (out & ~keep) | (dst & keep);
-    write_through(x, y, *px);
-    if (R.ztest_on && R.zwrite) *dp = zi;
+    write_through(Q, x, y, *px);
+    if (Q->ztest_on && Q->zwrite) *dp = zi;
 }
 
 /* ------------------------------------------------------------------ triangles and rectangles */
 
-static void draw_triangle(Vtx a, Vtx b, Vtx c, int through)
+/* band, nb: this thread draws the 8-row strips with (y / 8) % nb == band. Returns the pixels it shaded. */
+static u64 draw_triangle(const Raster *Q, int band, int nb, Vtx a, Vtx b, Vtx c, int through)
 {
+    u64 npix = 0;
     /* perspective-correct attributes: divide by w (here 1/w is stored in .w) */
     Vtx *v[3] = {&a, &b, &c};
     float area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-    if (area == 0) return;
-    if (!through && (cmd[0x1D] & 1)) {
+    if (area == 0) return 0;
+    if (!through && Q->cull_on) {
         int cw = area < 0;
-        if ((cmd[0x9B] & 1) ? !cw : cw) return;
+        if (Q->cull_cw ? !cw : cw) return 0;
     }
     int minx = (int)floorf(fminf(a.x, fminf(b.x, c.x))), maxx = (int)ceilf(fmaxf(a.x, fmaxf(b.x, c.x)));
     int miny = (int)floorf(fminf(a.y, fminf(b.y, c.y))), maxy = (int)ceilf(fmaxf(a.y, fmaxf(b.y, c.y)));
-    minx = clampi(minx, R.sx0, R.sx1); maxx = clampi(maxx, R.sx0, R.sx1);
-    miny = clampi(miny, R.sy0, R.sy1); maxy = clampi(maxy, R.sy0, R.sy1);
-    if (minx > maxx || miny > maxy) return;
+    minx = clampi(minx, Q->sx0, Q->sx1); maxx = clampi(maxx, Q->sx0, Q->sx1);
+    miny = clampi(miny, Q->sy0, Q->sy1); maxy = clampi(maxy, Q->sy0, Q->sy1);
+    if (minx > maxx || miny > maxy) return 0;
     float ia = 1.0f / area;
     float uq[3], vq[3], iw[3];
     for (int i = 0; i < 3; i++) {
@@ -768,8 +797,9 @@ static void draw_triangle(Vtx a, Vtx b, Vtx c, int through)
         uq[i] = v[i]->u * iw[i];
         vq[i] = v[i]->v * iw[i];
     }
-    float tw = through ? (float)R.tex_w : 1.0f, th = through ? (float)R.tex_h : 1.0f;
+    float tw = through ? (float)Q->tex_w : 1.0f, th = through ? (float)Q->tex_h : 1.0f;
     for (int y = miny; y <= maxy; y++) {
+        if (((y >> 3) % nb) != band) continue;
         float py = y + 0.5f;
         for (int x = minx; x <= maxx; x++) {
             float px = x + 0.5f;
@@ -782,36 +812,157 @@ static void draw_triangle(Vtx a, Vtx b, Vtx c, int through)
             }
             float z = w0 * a.z + w1 * b.z + w2 * c.z;
             float r, g, bl, al;
-            if (R.flat) { r = c.r; g = c.g; bl = c.b; al = c.a; }
+            if (Q->flat) { r = c.r; g = c.g; bl = c.b; al = c.a; }
             else { r = w0 * a.r + w1 * b.r + w2 * c.r; g = w0 * a.g + w1 * b.g + w2 * c.g; bl = w0 * a.b + w1 * b.b + w2 * c.b; al = w0 * a.a + w1 * b.a + w2 * c.a; }
             float iww = w0 * iw[0] + w1 * iw[1] + w2 * iw[2];
             float u = (w0 * uq[0] + w1 * uq[1] + w2 * uq[2]) / iww / tw;
             float vv = (w0 * vq[0] + w1 * vq[1] + w2 * vq[2]) / iww / th;
             float fog = w0 * a.fog + w1 * b.fog + w2 * c.fog;
-            shade_pixel(x, y, z, r, g, bl, al, u, vv, fog);
+            shade_pixel(Q, x, y, z, r, g, bl, al, u, vv, fog);
+            npix++;
         }
     }
+    return npix;
 }
 
-static void draw_sprite(Vtx a, Vtx b, int through)
+static u64 draw_sprite(const Raster *Q, int band, int nb, Vtx a, Vtx b, int through)
 {
+    u64 npix = 0;
     float x0 = fminf(a.x, b.x), x1 = fmaxf(a.x, b.x), y0 = fminf(a.y, b.y), y1 = fmaxf(a.y, b.y);
-    int ix0 = clampi((int)ceilf(x0 - 0.5f), R.sx0, R.sx1 + 1), ix1 = clampi((int)ceilf(x1 - 0.5f), R.sx0, R.sx1 + 1);
-    int iy0 = clampi((int)ceilf(y0 - 0.5f), R.sy0, R.sy1 + 1), iy1 = clampi((int)ceilf(y1 - 0.5f), R.sy0, R.sy1 + 1);
-    float tw = through ? (float)R.tex_w : 1.0f, th = through ? (float)R.tex_h : 1.0f;
+    int ix0 = clampi((int)ceilf(x0 - 0.5f), Q->sx0, Q->sx1 + 1), ix1 = clampi((int)ceilf(x1 - 0.5f), Q->sx0, Q->sx1 + 1);
+    int iy0 = clampi((int)ceilf(y0 - 0.5f), Q->sy0, Q->sy1 + 1), iy1 = clampi((int)ceilf(y1 - 0.5f), Q->sy0, Q->sy1 + 1);
+    float tw = through ? (float)Q->tex_w : 1.0f, th = through ? (float)Q->tex_h : 1.0f;
     /* texture coordinates go from a to b, whichever corner each is */
     float ua = a.u, ub = b.u, va = a.v, vb = b.v;
     float dx = b.x - a.x, dy = b.y - a.y;
     for (int y = iy0; y < iy1; y++) {
+        if (((y >> 3) % nb) != band) continue;
         float ty = dy != 0 ? ((y + 0.5f) - a.y) / dy : 0;
         float v = (va + (vb - va) * ty) / th;
         for (int x = ix0; x < ix1; x++) {
             float tx = dx != 0 ? ((x + 0.5f) - a.x) / dx : 0;
             float u = (ua + (ub - ua) * tx) / tw;
-            shade_pixel(x, y, b.z, b.r, b.g, b.b, b.a, u, v, b.fog);
+            shade_pixel(Q, x, y, b.z, b.r, b.g, b.b, b.a, u, v, b.fog);
         }
+        npix += (u64)(ix1 > ix0 ? ix1 - ix0 : 0);
     }
+    return npix;
 }
+
+/* ------------------------------------------------------------------ drawing on all cores
+
+   Draws are queued with a copy of the state they need. At a sync point (end of a display
+   list, the game or the GE reading what was drawn, a target or texture going away) every
+   thread runs the whole queue in order, each on its own 8-row strips, so the result is the
+   same as drawing one by one. */
+
+typedef struct { int kind, through, state; Vtx v[3]; } Job;
+#define MAX_JOBS 16384
+#define MAX_STATES 4096
+#define MAX_THREADS 32
+static Job g_jobs[MAX_JOBS];
+static int g_njobs;
+static Raster g_states[MAX_STATES];
+static int g_nstates, g_state_dirty = 1;
+static int g_nthreads = 1;
+static HANDLE g_go[MAX_THREADS];
+static u64 g_pix[MAX_THREADS];
+
+static void run_jobs(int band)
+{
+    u64 n = 0;
+    for (int i = 0; i < g_njobs; i++) {
+        const Job *j = &g_jobs[i];
+        const Raster *Q = &g_states[j->state];
+        if (j->kind == 0) n += draw_triangle(Q, band, g_nthreads, j->v[0], j->v[1], j->v[2], j->through);
+        else n += draw_sprite(Q, band, g_nthreads, j->v[0], j->v[1], j->through);
+    }
+    g_pix[band] += n;
+}
+
+/* Workers spin for a while after each batch (batches come every few hundred microseconds
+   while a frame is drawn) and only then sleep on their event, so waking them is cheap. */
+static volatile LONG g_gen, g_left, g_sleepers;
+
+static DWORD WINAPI raster_worker(void *arg)
+{
+    int id = (int)(intptr_t)arg;
+    LONG seen = 0;
+    for (;;) {
+        int spins = 0;
+        while (g_gen == seen) {
+            if (++spins < 64) { YieldProcessor(); continue; }
+            InterlockedIncrement(&g_sleepers);
+            if (g_gen == seen) WaitForSingleObject(g_go[id], INFINITE);
+            InterlockedDecrement(&g_sleepers);
+            spins = 0;
+        }
+        seen = g_gen;
+        run_jobs(id);
+        InterlockedDecrement(&g_left);
+    }
+    return 0;
+}
+
+u64 g_perf_flushes, g_perf_flush_us, g_perf_jobs;
+static void ge_flush(void)
+{
+    if (g_njobs) {
+        u64 t0 = now_us();
+        g_perf_flushes++; g_perf_jobs += (u64)g_njobs;
+        g_left = g_nthreads - 1;
+        InterlockedIncrement(&g_gen);
+        for (int i = 1; i < g_nthreads; i++) SetEvent(g_go[i]);
+        run_jobs(0);
+        for (int k = 0; g_left; k++) { if (k < 2000) YieldProcessor(); else SwitchToThread(); }
+        for (int i = 0; i < g_nthreads; i++) { g_perf_pixels += g_pix[i]; g_pix[i] = 0; }
+        g_perf_flush_us += now_us() - t0;
+    }
+    g_njobs = 0;
+    g_nstates = 0;
+    for (int i = 0; i < g_ndefer; i++) free(g_defer[i]);
+    g_ndefer = 0;
+    for (int i = 0; i < MAX_TARGETS; i++) g_rt[i].queued = 0;
+    g_state_dirty = 1;
+}
+
+u64 g_flush_why[64];
+static void ge_flush_r(int why) { if (g_njobs) g_flush_why[why]++; ge_flush(); }
+
+static void enqueue(int kind, const Vtx *a, const Vtx *b, const Vtx *c, int through)
+{
+    if (g_njobs == MAX_JOBS) ge_flush_r(7);
+    if (g_state_dirty) {
+        if (g_nstates == MAX_STATES) ge_flush_r(8);
+        g_states[g_nstates++] = R;
+        g_state_dirty = 0;
+    }
+    R.t->queued = 1;
+    Job *j = &g_jobs[g_njobs++];
+    j->kind = kind; j->through = through; j->state = g_nstates - 1;
+    j->v[0] = *a; j->v[1] = *b;
+    if (c) j->v[2] = *c;
+}
+
+static void raster_threads_start(void)
+{
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    int n = (int)si.dwNumberOfProcessors;
+    if (n > MAX_THREADS) n = MAX_THREADS;
+    if (n < 1) n = 1;
+    for (int i = 1; i < n; i++) {
+        g_go[i] = CreateEventA(NULL, FALSE, FALSE, NULL);
+        HANDLE h = CreateThread(NULL, 0, raster_worker, (void *)(intptr_t)i, 0, NULL);
+        if (!h) { n = i; break; }
+        SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);
+        CloseHandle(h);
+    }
+    g_nthreads = n;
+    rt_log("GE: drawing on %d threads", n);
+}
+
+
 
 /* Clip a triangle against the near plane (z > -w) in clip space. */
 static int clip_near(const Vtx *in, int n, Vtx *out)
@@ -838,7 +989,7 @@ static void tri3d(Vtx a, Vtx b, Vtx c, int through)
     if (through) {
         Vtx *v[3] = {&a, &b, &c};
         for (int i = 0; i < 3; i++) { v[i]->x *= R.s; v[i]->y *= R.s; }
-        draw_triangle(a, b, c, 1);
+        enqueue(0, &a, &b, &c, 1);
         return;
     }
     Vtx in[3] = {a, b, c}, poly[8];
@@ -846,7 +997,7 @@ static void tri3d(Vtx a, Vtx b, Vtx c, int through)
     if (a.z < -a.w || b.z < -b.w || c.z < -c.w) n = clip_near(in, 3, poly);
     else memcpy(poly, in, sizeof in);
     for (int i = 0; i < n; i++) if (!to_screen(&poly[i], R.s)) return;
-    for (int i = 1; i + 1 < n; i++) draw_triangle(poly[0], poly[i], poly[i + 1], 0);
+    for (int i = 1; i + 1 < n; i++) enqueue(0, &poly[0], &poly[i], &poly[i + 1], 0);
 }
 
 /* ------------------------------------------------------------------ setting up a draw */
@@ -893,6 +1044,8 @@ static void setup_raster(void)
     R.sx0 = x0 * R.s; R.sy0 = y0 * R.s;
     R.sx1 = clampi((x1 + 1) * R.s - 1, 0, R.t->w * R.s - 1);
     R.sy1 = clampi((y1 + 1) * R.s - 1, 0, R.t->h * R.s - 1);
+    R.cull_on = cmd[0x1D] & 1; R.cull_cw = cmd[0x9B] & 1;
+    g_state_dirty = 1;
 }
 
 static void do_prim(u32 data)
@@ -907,6 +1060,7 @@ static void do_prim(u32 data)
     int through = f.through;
     setup_raster();
     static Vtx vb[65536];
+    u64 tv0 = now_us();
     int stride = f.size * (f.nm > 1 ? f.nm : 1);
     for (int i = 0; i < count; i++) {
         u32 idx = i;
@@ -915,6 +1069,7 @@ static void do_prim(u32 data)
         else if (idxfmt == 3) idx = LW(iaddr + 4 * i);
         read_vertex(&f, vaddr + idx * (u32)stride, &vb[i], NULL);
     }
+    g_perf_vtx_us += now_us() - tv0;
     if (g_ge_dump && g_frame >= (u64)g_ge_dump && g_frame < (u64)g_ge_dump + 60) {   /* --gedump FRAME: log draws of 4 frames */
         rt_log("prim type %d n %d vt %06X through %d tex %d %dx%d fmt %d clear %d | fb %08X/%d/%d tex %08X/%d blend %d %X | vp %.1f %.1f c %.1f %.1f off %.2f %.2f",
                type, count, vt, through, R.tex_on, R.tex_w, R.tex_h, cmd[0xC3] & 15, R.clear,
@@ -949,7 +1104,7 @@ static void do_prim(u32 data)
             Vtx a = vb[i], b = vb[i + 1];
             if (through) { a.x *= R.s; a.y *= R.s; b.x *= R.s; b.y *= R.s; }
             else { if (!to_screen(&a, R.s) || !to_screen(&b, R.s)) continue; }
-            draw_sprite(a, b, through);
+            enqueue(1, &a, &b, NULL, through);
         }
         break;
     default: break;                            /* points and lines: not drawn yet */
@@ -966,6 +1121,8 @@ static void do_transfer(void)
     int sx = cmd[0xEB] & 0x3FF, sy = (cmd[0xEB] >> 10) & 0x3FF, dx = cmd[0xEC] & 0x3FF, dy = (cmd[0xEC] >> 10) & 0x3FF;
     int w = (cmd[0xEE] & 0x3FF) + 1, h = ((cmd[0xEE] >> 10) & 0x3FF) + 1;
     int bpp = (cmd[0xEA] & 1) ? 4 : 2;
+    g_mem_epoch++;
+    ge_flush_r(9);
     sync_targets_overlapping(src, src + (u32)(sw * (sy + h) * bpp), 1);
     for (int y = 0; y < h; y++)
         memmove(PTR(dst + (u32)(((dy + y) * dw + dx) * bpp)), PTR(src + (u32)(((sy + y) * sw + sx) * bpp)), (size_t)w * bpp);
@@ -984,6 +1141,8 @@ static CPU g_intr_cpu;
 static void ge_interrupt(u32 func, u32 a0, u32 a1)
 {
     if (!func) return;
+    ge_flush_r(10);                                  /* the handler may look at what was drawn */
+    g_mem_epoch++;
     /* run the game's GE handler as an interrupt, on its own registers and stack */
     if (!g_intr_cpu.r[29]) g_intr_cpu.r[29] = kalloc_user(0x4000, 1, "GE interrupt stack") + 0x3F00;
     if (g_cur) g_intr_cpu.r[28] = g_cur->cpu.r[28];
@@ -997,6 +1156,7 @@ static void run_list(GeList *L)
     u64 t = now_us();
     g_list_serial++;
     run_list_inner(L);
+    ge_flush_r(11);
     u64 h0 = now_us();
     for (int i = 0; i < MAX_TARGETS; i++)
         if (g_rt[i].color && g_rt[i].touched == g_list_serial) g_rt[i].vhash = vram_hash(&g_rt[i]);
@@ -1056,6 +1216,8 @@ static void run_list_inner(GeList *L)
             u32 ca = (cmd[0xB0] & 0xFFFFF0) | ((cmd[0xB1] << 8) & 0xFF000000u);
             int bytes = (int)(d & 0x7F) * 32;
             if (bytes > (int)sizeof clut) bytes = sizeof clut;
+            if ((ca & 0x1F000000u) == 0x04000000u) ge_flush_r(12);
+            g_mem_epoch++;
             if (ca) memcpy(clut, PTR(ca), (size_t)bytes);
             clut_loaded_bytes = bytes;
             break;
@@ -1104,6 +1266,7 @@ void ge_init(void)
     memset(cmd, 0, sizeof cmd);
     cmd[0xD5] = (479) | (271 << 10);
     cmd[0x9D] = 512;
+    raster_threads_start();
 }
 
 /* ------------------------------------------------------------------ system calls */
