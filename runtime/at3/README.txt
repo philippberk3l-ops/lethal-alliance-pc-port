@@ -6,5 +6,5 @@ decoder from FFmpeg made standalone, taken unchanged at PPSSPP commit
 Copyright (c) 2010-2013 Maxim Poliakovski and the FFmpeg and PPSSPP authors.
 They are under the GNU Lesser General Public License 2.1 or later: see COPYING.LGPLv2.1.
 
-bridge.cpp (plain C names for mpeg.c) and shim/ (three small stand-ins for PPSSPP headers the files include (logging, aligned
-memory, CPU type)) were written for this port.
+Written for this port: bridge.cpp (plain C names for mpeg.c) and shim/ (stand-ins for three
+PPSSPP headers the files include: logging, aligned memory, CPU type).
