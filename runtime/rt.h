@@ -40,6 +40,10 @@ void kernel_init(const ModuleDesc *m, int argc, char **argv);
 void kernel_run(void);
 void kernel_dump_threads(void);
 u64  now_us(void);
+/* time accounting for the perf report (microseconds) */
+extern u64 g_perf_ge, g_perf_check, g_perf_present, g_perf_idle, g_perf_sas;
+extern u32 g_perf_flips;
+extern u64 g_perf_pixels, g_perf_prims;
 CPU *cur_cpu(void);
 void run_guest(CPU *c, u32 func);       /* call game code with ra = 0, following stray returns */
 /* Block the current thread until wake_thread() or the timeout (0 = none).

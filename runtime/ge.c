@@ -110,7 +110,9 @@ static void vram_to_target(Target *t)
 /* If the game changed this target's VRAM since the GE last saw it, take the game's version. */
 static void target_check(Target *t)
 {
+    u64 t0 = now_us();
     if (vram_hash(t) != t->vhash) vram_to_target(t);
+    g_perf_check += now_us() - t0;
 }
 
 static Target *find_target(u32 addr)
@@ -666,6 +668,7 @@ static inline void write_through(int x, int y, u32 col)
 
 static void shade_pixel(int x, int y, float z, float r, float g, float b, float a, float u, float v, float fog)
 {
+    g_perf_pixels++;
     Target *t = R.t;
     int W = t->w * t->s;
     u32 *px = &t->color[y * W + x];
@@ -894,6 +897,7 @@ static void setup_raster(void)
 
 static void do_prim(u32 data)
 {
+    g_perf_prims++;
     int type = (data >> 16) & 7, count = data & 0xFFFF;
     g_prims++;
     if (!count) return;
@@ -990,10 +994,14 @@ static void run_list_inner(GeList *L);
 
 static void run_list(GeList *L)
 {
+    u64 t = now_us();
     g_list_serial++;
     run_list_inner(L);
+    u64 h0 = now_us();
     for (int i = 0; i < MAX_TARGETS; i++)
         if (g_rt[i].color && g_rt[i].touched == g_list_serial) g_rt[i].vhash = vram_hash(&g_rt[i]);
+    g_perf_check += now_us() - h0;
+    g_perf_ge += now_us() - t;
 }
 
 static void run_list_inner(GeList *L)

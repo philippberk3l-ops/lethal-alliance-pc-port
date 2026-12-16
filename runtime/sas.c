@@ -175,8 +175,8 @@ static void core(u32 out, int with_mix, int lvol, int rvol)
    time and lets lower-priority threads run. Without this wait the game's audio thread
    (priority 0x10) busy-loops while sound is paused and the main thread never runs. */
 #define SAS_MIX_US 1000
-u32 sas_Core(CPU *c) { core(A(1), 0, 0, 0); thread_wait(W_DELAY, 0, SAS_MIX_US, 0); return 0; }
-u32 sas_CoreWithMix(CPU *c) { core(A(1), 1, (int)A(2), (int)A(3)); thread_wait(W_DELAY, 0, SAS_MIX_US, 0); return 0; }
+u32 sas_Core(CPU *c) { u64 t = now_us(); core(A(1), 0, 0, 0); g_perf_sas += now_us() - t; thread_wait(W_DELAY, 0, SAS_MIX_US, 0); return 0; }
+u32 sas_CoreWithMix(CPU *c) { u64 t = now_us(); core(A(1), 1, (int)A(2), (int)A(3)); g_perf_sas += now_us() - t; thread_wait(W_DELAY, 0, SAS_MIX_US, 0); return 0; }
 
 static Voice *V(CPU *c) { return A(1) < NV ? &g_v[A(1)] : NULL; }
 #define VOICE Voice *v = V(c); if (!v) return 0x80420010u

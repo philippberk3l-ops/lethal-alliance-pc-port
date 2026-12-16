@@ -63,6 +63,28 @@ void kobj_free(u32 uid)
 
 static LARGE_INTEGER g_qpf, g_qp0;
 
+u64 g_perf_ge, g_perf_check, g_perf_present, g_perf_idle, g_perf_sas;
+u32 g_perf_flips;
+u64 g_perf_pixels, g_perf_prims;
+
+static void perf_report(void)
+{
+    static u64 t0, vb0;
+    static u64 vblanks;
+    u64 now = now_us();
+    vblanks++;
+    if (!t0) { t0 = now; return; }
+    if (now - t0 < 5000000) return;
+    double sec = (now - t0) / 1e6;
+    u64 other = (now - t0) - g_perf_ge - g_perf_present - g_perf_idle - g_perf_sas;
+    rt_log("perf: %.1f Mpixels/s, %.0f draws/s", g_perf_pixels / sec / 1e6, g_perf_prims / sec); g_perf_pixels = g_perf_prims = 0;
+    rt_log("perf: %.0f vblank/s, %.0f game frames/s | per second: GE %.0f ms (VRAM checks %.0f), present %.0f ms, sas %.0f ms, idle %.0f ms, game code+rest %.0f ms",
+           (vblanks - vb0) / sec, g_perf_flips / sec, g_perf_ge / sec / 1000, g_perf_check / sec / 1000,
+           g_perf_present / sec / 1000, g_perf_sas / sec / 1000, g_perf_idle / sec / 1000, other / sec / 1000);
+    t0 = now; vb0 = vblanks;
+    g_perf_ge = g_perf_check = g_perf_present = g_perf_idle = g_perf_sas = 0; g_perf_flips = 0;
+}
+
 u64 now_us(void)
 {
     LARGE_INTEGER t;
@@ -372,6 +394,7 @@ static void on_vblank(void)
             thread_wake(t, 0);
     }
     display_vblank();
+    perf_report();
 }
 
 static u64 time_events(void)
@@ -441,7 +464,9 @@ void kernel_run(void)
         if (next > now) {
             u64 ms = (next - now) / 1000;
             if (ms > 10) ms = 10;
+            u64 s0 = now_us();
             Sleep((DWORD)ms);
+            g_perf_idle += now_us() - s0;
         }
     }
 }

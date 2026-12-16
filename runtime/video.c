@@ -187,9 +187,66 @@ static u8 stick(int v, int invert)
     return (u8)(x < 0 ? 0 : x > 255 ? 255 : x);
 }
 
+/* Scripted presses for test runs: "--press start@25,cross@32.5,down@40" holds each
+   button for a quarter second at that many seconds after launch, and saves a screenshot
+   (native_press_N.bmp) just before it. */
+#define MAX_PRESS 64
+static struct { double at; u32 btn; int shot; } g_press[MAX_PRESS];
+static int g_npress;
+static double g_t0;
+
+static double now_s(void)
+{
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)f.QuadPart;
+}
+
+void input_script(const char *spec)
+{
+    static const struct { const char *n; u32 b; } names[] = {
+        {"select", PSP_SELECT}, {"start", PSP_START}, {"up", PSP_UP}, {"right", PSP_RIGHT},
+        {"down", PSP_DOWN}, {"left", PSP_LEFT}, {"l", PSP_L}, {"r", PSP_R},
+        {"triangle", PSP_TRI}, {"circle", PSP_CIRCLE}, {"cross", PSP_CROSS}, {"square", PSP_SQUARE},
+        {"shot", 0}};                                   /* shot@T: only a screenshot */
+    g_t0 = now_s();
+    char buf[1024];
+    snprintf(buf, sizeof buf, "%s", spec);
+    for (char *tok = strtok(buf, ","); tok && g_npress < MAX_PRESS; tok = strtok(NULL, ",")) {
+        char *at = strchr(tok, '@');
+        if (!at) continue;
+        *at = 0;
+        for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+            if (!_stricmp(tok, names[i].n)) {
+                g_press[g_npress].at = atof(at + 1);
+                g_press[g_npress].btn = names[i].b;
+                g_npress++;
+            }
+    }
+    rt_log("input script: %d presses", g_npress);
+}
+
+static u32 script_buttons(void)
+{
+    if (!g_npress) return 0;
+    double t = now_s() - g_t0;
+    u32 b = 0;
+    for (int i = 0; i < g_npress; i++) {
+        if (t >= g_press[i].at - 0.05 && !g_press[i].shot) {
+            g_press[i].shot = 1;
+            char name[64];
+            snprintf(name, sizeof name, "native_press_%d.bmp", i);
+            video_screenshot(name);
+            rt_log("input script: t=%.1f press %04X (screenshot %s)", t, g_press[i].btn, name);
+        }
+        if (t >= g_press[i].at && t < g_press[i].at + 0.25) b |= g_press[i].btn;
+    }
+    return b;
+}
+
 void input_read(u32 *buttons, u8 *lx, u8 *ly, u8 *rx, u8 *ry)
 {
-    u32 b = 0;
+    u32 b = script_buttons();
     int ax = 0, ay = 0;
     if (GetForegroundWindow() == g_hwnd) {
         /* keyboard: WASD move, arrows d-pad, J/K/L/I = Square/Cross/Circle/Triangle */

@@ -78,6 +78,7 @@ static u32 g_fb_addr = 0x04000000u, g_fb_stride = 512, g_fb_fmt = 3;
 u32 disp_SetMode(CPU *c) { return 0; }
 u32 disp_SetFrameBuf(CPU *c)
 {
+    g_perf_flips++;
     { extern int ge_dumping(void); if (ge_dumping()) rt_log("flip -> %08X stride %d format %d sync %d", A(0), A(1), A(2), A(3)); }
     if (A(0)) { g_fb_addr = A(0); g_fb_stride = A(1); g_fb_fmt = A(2); }
     return 0;
@@ -96,7 +97,9 @@ u32 disp_One(CPU *c) { return 1; }
 void display_vblank(void)
 {
     ge_run_pending();
+    u64 t = now_us();
     video_present(g_fb_addr, (int)g_fb_stride, (int)g_fb_fmt);
+    g_perf_present += now_us() - t;
 }
 
 /* ------------------------------------------------------------------ controls */

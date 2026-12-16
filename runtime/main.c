@@ -349,10 +349,74 @@ static void load_module(const ModuleDesc *m)
     rt_log("loaded %s (%s) at %08X-%08X, entry %08X", m->path, m->module_name, m->base, m->base + m->memsz, m->entry);
 }
 
+/* --profile T: from T seconds on, sample the game thread's instruction pointer every
+   millisecond; the test-run timer prints the hottest functions (names from the .pdb). */
+static HANDLE g_main_thread;
+static DWORD g_prof_start;
+static u64 *g_prof;
+static volatile LONG g_nprof;
+#define PROF_MAX 400000
+
+static DWORD WINAPI profiler(void *arg)
+{
+    (void)arg;
+    Sleep(g_prof_start * 1000);
+    g_prof = malloc(PROF_MAX * sizeof *g_prof);
+    while (g_nprof < PROF_MAX) {
+        Sleep(1);
+        if (SuspendThread(g_main_thread) == (DWORD)-1) break;
+        CONTEXT ctx; ctx.ContextFlags = CONTEXT_CONTROL;
+        if (GetThreadContext(g_main_thread, &ctx)) g_prof[g_nprof++] = ctx.Rip;
+        ResumeThread(g_main_thread);
+    }
+    return 0;
+}
+
+typedef struct { DWORD SizeOfStruct, TypeIndex; u64 Reserved[2]; DWORD Index, Size; u64 ModBase; DWORD Flags;
+                 u64 Value, Address; DWORD Register, Scope, Tag, NameLen, MaxNameLen; char Name[1]; } SymInfo;
+
+static void profile_report(void)
+{
+    LONG n = g_nprof;
+    if (!n) return;
+    HMODULE dh = LoadLibraryA("dbghelp.dll");
+    BOOL (WINAPI *init)(HANDLE, const char *, BOOL) = dh ? (void *)GetProcAddress(dh, "SymInitialize") : NULL;
+    BOOL (WINAPI *from)(HANDLE, u64, u64 *, SymInfo *) = dh ? (void *)GetProcAddress(dh, "SymFromAddr") : NULL;
+    if (init) init(GetCurrentProcess(), g_exe_dir, TRUE);
+    enum { NB = 4096 };
+    static char names[NB][64];
+    static int counts[NB];
+    int nb = 0;
+    for (LONG i = 0; i < n; i++) {
+        char nm[64];
+        union { SymInfo si; char buf[sizeof(SymInfo) + 256]; } u;
+        memset(&u.si, 0, sizeof u.si);
+        u.si.SizeOfStruct = 88; u.si.MaxNameLen = 200;
+        u64 disp;
+        u8 *a = (u8 *)(uintptr_t)g_prof[i];
+        if (from && from(GetCurrentProcess(), g_prof[i], &disp, &u.si)) snprintf(nm, sizeof nm, "%s", u.si.Name);
+        else snprintf(nm, sizeof nm, "%s", where(a));
+        int k;
+        for (k = 0; k < nb && strcmp(names[k], nm); k++) {}
+        if (k == nb) { if (nb == NB) continue; snprintf(names[nb++], 64, "%s", nm); }
+        counts[k]++;
+    }
+    rt_log("profile: %ld samples", n);
+    for (int shown = 0; shown < 30; shown++) {
+        int best = -1;
+        for (int k = 0; k < nb; k++) if (counts[k] && (best < 0 || counts[k] > counts[best])) best = k;
+        if (best < 0) break;
+        rt_log("  %5.1f%%  %s", 100.0 * counts[best] / n, names[best]);
+        counts[best] = 0;
+    }
+}
+
 static DWORD WINAPI quit_later(void *arg)
 {
     Sleep(*(DWORD *)arg * 1000);
     rt_log("test time is up (%lu s)", *(DWORD *)arg);
+    if (g_main_thread) SuspendThread(g_main_thread);
+    profile_report();
     kernel_dump_threads();
     video_screenshot("native_shot.bmp");
     { void ge_dump_targets(void); ge_dump_targets(); }
@@ -378,6 +442,12 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--mute")) g_set.volume = 0;
         if (!strcmp(argv[i], "--log")) g_set.log_hle = 1;
         if (!strcmp(argv[i], "--watch") && i + 1 < argc) { void debug_watch_range(u32, u32); debug_watch_range((u32)strtoul(argv[i + 1], NULL, 16), 0x40); }
+        if (!strcmp(argv[i], "--press") && i + 1 < argc) { void input_script(const char *); input_script(argv[i + 1]); }
+        if (!strcmp(argv[i], "--profile") && i + 1 < argc) {
+            DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main_thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
+            g_prof_start = (DWORD)atoi(argv[i + 1]);
+            CreateThread(NULL, 0, profiler, NULL, 0, NULL);
+        }
         if (!strcmp(argv[i], "--gedump") && i + 1 < argc) { extern int g_ge_dump; g_ge_dump = atoi(argv[i + 1]); }
         if (!strcmp(argv[i], "--seconds") && i + 1 < argc) {
             g_quiet = 1;
