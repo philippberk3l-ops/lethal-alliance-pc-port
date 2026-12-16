@@ -1,0 +1,80 @@
+Lethal Alliance PC - changes
+
+0.4.4
+- Floors, walls and models no longer go missing or see-through: the PSP's backface culling
+  was read the wrong way round, so every one-sided surface was thrown away when it faced
+  the camera and kept when it faced away. Coruscant's street floor and shop fronts were
+  missing (Rianna walked on nothing), and models showed their insides (her face seen through
+  the back of her head). The picture now matches the one drawn with no culling at all.
+
+0.4.3
+- F12 saves a bug report in bug_reports (next to the game): a screenshot, every picture buffer,
+  and the list of everything drawn in the next 3 frames. Press it where something shows
+  through or a texture is missing, so the exact draw can be found and fixed.
+- The game's call to end itself (sceKernelStopUnloadSelfModuleWithStatus) now closes it
+  cleanly. native_log.txt lists the system calls that are not implemented: apart from one
+  clock call the game never makes, they are all ad-hoc network play (answered "no network").
+
+0.4.2
+- Much smoother in a window: the picture is handed to Windows with the flip model instead of
+  the old blit model, which made Windows copy every frame once more. At scale 4 in a window the
+  first Coruscant area went from about 7 to 20-24 frames per second.
+- Walls and floors no longer let things behind them show through: depth was cut off at each
+  corner of a triangle, which tilted the depth of big walls near the camera; it is now
+  limited per pixel, as on the PSP.
+- The glow and blur work buffers are drawn at the PSP's own size (a blur gains nothing from
+  more pixels), and the game's effects read other render targets directly instead of copying
+  them first.
+- native_log.txt says why the game stopped (window closed, game quit) and, each second, how
+  long handing pictures to the window took.
+
+0.4.1
+- Movies have sound: their ATRAC3plus sound is decoded with the ATRAC3+ decoder from FFmpeg, in
+  the standalone form PPSSPP keeps (runtime/at3, LGPL 2.1 or later; licence text included).
+- Releases now carry the whole runtime folder (0.2.0 to 0.4.0 left out the Direct3D part,
+  ge_d3d.inc, which only mattered on a PC without the source folder).
+
+0.4.0
+- Movies play: the intro crawl and the cutscenes are decoded with Windows' own H.264 decoder
+  (Media Foundation, part of Windows; nothing extra to install). L or R (keyboard Q or E) skips
+  a movie, as on the PSP.
+- Movie sound is still silent (its ATRAC3plus format needs its own decoder; next step). The
+  game's other sound and music are unchanged.
+
+0.3.1
+- Levels run faster: the texture cache keeps 8 entries per slot instead of 1, so a level's
+  textures no longer push each other out and get rebuilt every frame (texture work per second
+  went from about 400 ms to 8 ms).
+- The glow and haze effect is done by Direct3D: the game reads its own picture through a colour
+  palette, and that lookup now runs in the pixel shader instead of copying the picture back to the
+  processor 8 times a frame.
+- Colours in levels are right: the washed-out white haze over everything (Rianna looked
+  see-through) is gone. The PSP keeps the stencil in the picture's alpha, and the haze effect
+  reads it; the stencil value is now written there too.
+
+0.3.0
+- The game now gets past the menu: New Game starts the first level (Coruscant) and you can play.
+  The game changes level by restarting itself with the next level's name, which the disc's loader
+  hands over in a memory block; the PC version now sets up and keeps that block the same way.
+- Profiles: the save-size check looks in the right folder.
+- Videos (intro and cutscenes) are skipped for now instead of hanging the game.
+
+0.2.0
+- Much faster: drawing goes through Direct3D 11 on WARP, Microsoft's renderer that runs on the
+  processor's cores (the graphics card is not used). The menus run at the game's full 30 frames a
+  second (0.1.0: about 2), and the title appears after about 8 seconds.
+- The window is only redrawn when the game drew something new.
+- Sound: fixed a crash when the game closed (in wdmaud.drv), and fixed choppy sound when a frame
+  is slow.
+- If WARP can't start on a PC, the game draws with its older built-in renderer by itself.
+- New start menu, laid out like the Battlefront III PC manager: a big LAUNCH button, quick
+  checkboxes, the pages in a side bar, and the title picture from your own ISO. It works with an
+  Xbox controller too (A launch, B back, LB/RB pages, START launch).
+
+0.1.0
+- First version: the game starts from your own ISO, shows the title screen and the menus
+  (profiles, create profile).
+- LethalAlliancePC.exe builds the game the first time and starts it; LethalAllianceMenu.exe is the
+  start menu with the settings (picture size, shape, textures, screen, language).
+- Known: the processor draws everything, so menus are slow at 2x picture size and up. Choose
+  "PSP 480x272" in the start menu's settings for the most speed until drawing is spread over all cores.

@@ -1,0 +1,28 @@
+# Python caches and backups
+__pycache__/
+*.before_*.py
+
+# Never commit game files or anything made from them. Bring your own copy.
+*.iso
+*.cso
+*.chd
+*.prx
+*.PRX
+*.bin
+*.BIN
+*.pmf
+*.at3
+*.png
+*.bmp
+*.jpg
+PSP_GAME/
+*_recomp/
+*_build/
+*_saves/
+
+# what the build and the game write
+*.exe
+*.pdb
+*.o
+native_*.txt
+native_*.bin
