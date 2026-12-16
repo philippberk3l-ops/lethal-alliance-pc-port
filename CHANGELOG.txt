@@ -8,6 +8,9 @@ Lethal Alliance PC - changes
 - Sound: fixed a crash when the game closed (in wdmaud.drv), and fixed choppy sound when a frame
   is slow.
 - If WARP can't start on a PC, the game draws with its older built-in renderer by itself.
+- New start menu, laid out like the Battlefront III PC manager: a big LAUNCH button, quick
+  checkboxes, the pages in a side bar, and the title picture from your own ISO. It works with an
+  Xbox controller too (A launch, B back, LB/RB pages, START launch).
 
 0.1.0
 - First version: the game starts from your own ISO, shows the title screen and the menus
