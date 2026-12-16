@@ -2,7 +2,10 @@ Star Wars: Lethal Alliance - PC (a native PC version of the PSP game)
 
 This is an unofficial fan project. No game files are included, and none will ever be provided. Bring your own copy.
 
-HOW TO INSTALL: you need LethalAlliancePC.exe and your own copy of the game as an ISO.
+EASIEST: run LethalAlliancePC-Setup.exe. It finds your ISO, sets up the folder, installs Zig if needed, builds the
+game and makes shortcuts. The steps below are the same thing by hand.
+
+HOW TO INSTALL BY HAND: you need LethalAlliancePC.exe and your own copy of the game as an ISO.
 
 1. Dump your own UMD of Star Wars: Lethal Alliance (Europe, ULES00599) to an .iso file.
 2. Put LethalAlliancePC.exe (and LethalAllianceMenu.exe, the start menu with the settings) in the folder with the ISO.

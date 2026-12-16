@@ -2,7 +2,7 @@
 
   python LethalAlliancePC_update/make_release.py <out folder>
 
-Needs PyInstaller (pip install pyinstaller) and Zig. Writes into <out folder>: LethalAlliancePC.exe (the launcher,
+Needs PyInstaller (pip install pyinstaller) and Zig. Writes into <out folder>: LethalAlliancePC-Setup.exe (the installer), LethalAlliancePC.exe (the launcher,
 with the translator, build script, runtime and VERSION.txt inside), LethalAllianceMenu.exe (the start menu), a zip
 with both and the small text files, and SHA256SUMS.txt. No game file is ever put in: only the files named below.
 """
@@ -48,10 +48,22 @@ def main(out):
                     os.path.join(HERE, "menu.c"), "-lgdi32", "-luser32", "-lshell32", "-ladvapi32", "-o", menu], check=True)
     if os.path.isfile(menu[:-4] + ".pdb"):
         os.remove(menu[:-4] + ".pdb")
-    exes = ["LethalAlliancePC.exe", "LethalAllianceMenu.exe"]
+    # the installer: one window that sets everything up, carrying the launcher, the menu and the text files
+    with tempfile.TemporaryDirectory() as tmp:
+        pay = os.path.join(tmp, "payload")
+        os.makedirs(pay)
+        for name in ["LethalAlliancePC.exe", "LethalAllianceMenu.exe"]:
+            shutil.copyfile(os.path.join(out, name), os.path.join(pay, name))
+        for rel in BESIDE:
+            shutil.copyfile(os.path.join(HERE, rel), os.path.join(pay, rel))
+        subprocess.run([sys.executable, "-m", "PyInstaller", "--onefile", "--windowed", "--noconfirm",
+                        "--name", "LethalAlliancePC-Setup", "--add-data", f"{pay}{os.pathsep}payload",
+                        "--distpath", out, "--workpath", os.path.join(tmp, "work"), "--specpath", tmp,
+                        os.path.join(HERE, "installer.py")], check=True)
+    exes = ["LethalAlliancePC-Setup.exe", "LethalAlliancePC.exe", "LethalAllianceMenu.exe"]
     zip_name = f"Lethal-Alliance-PC-{version}.zip"
     with zipfile.ZipFile(os.path.join(out, zip_name), "w", zipfile.ZIP_DEFLATED) as z:
-        for e in exes:
+        for e in exes[1:]:                       # the zip: launcher and menu (the installer is its own download)
             z.write(os.path.join(out, e), e)
         for rel in BESIDE:
             z.write(os.path.join(HERE, rel), rel)

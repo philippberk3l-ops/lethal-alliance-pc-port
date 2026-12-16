@@ -1,5 +1,15 @@
 Lethal Alliance PC - changes
 
+0.4.5
+- Installer: LethalAlliancePC-Setup.exe sets everything up in one window. It finds your ISO
+  (or you pick it), links it into the game folder without using extra disk space, installs
+  the free Zig compiler with winget if you tick that box, builds the game once, and makes
+  desktop and Start menu shortcuts. Uninstall from Settings > Apps; your saves and your ISO
+  are kept unless you choose otherwise.
+- No more coloured speckles under characters' feet: drawing without the stencil test wrote
+  into the framebuffer's alpha, where the PSP keeps its stencil, and the game's glow effect
+  turned that into colour. Alpha now changes only through stencil operations, as on the PSP.
+
 0.4.4
 - Floors, walls and models no longer go missing or see-through: the PSP's backface culling
   was read the wrong way round, so every one-sided surface was thrown away when it faced
