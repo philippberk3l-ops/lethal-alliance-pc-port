@@ -1073,6 +1073,7 @@ static int clip_near(const Vtx *in, int n, Vtx *out)
     return m;
 }
 
+int ge_dumping(void);
 static void tri3d(Vtx a, Vtx b, Vtx c, int through)
 {
     if (through) {
@@ -1085,7 +1086,7 @@ static void tri3d(Vtx a, Vtx b, Vtx c, int through)
     int n = 3;
     if (a.z < -a.w || b.z < -b.w || c.z < -c.w) n = clip_near(in, 3, poly);
     else memcpy(poly, in, sizeof in);
-    for (int i = 0; i < n; i++) if (!to_screen(&poly[i], R.s)) return;
+    for (int i = 0; i < n; i++) if (!to_screen(&poly[i], R.s)) { if (g_ge_dump && ge_dumping()) rt_log("   triangle dropped: w %.3f after clipping", poly[i].w); return; }
     for (int i = 1; i + 1 < n; i++) enqueue(0, &poly[0], &poly[i], &poly[i + 1], 0);
 }
 
@@ -1199,7 +1200,12 @@ static void setup_raster(void)
     R.sx0 = x0 * R.s; R.sy0 = y0 * R.s;
     R.sx1 = clampi((x1 + 1) * R.s - 1, 0, R.t->w * R.s - 1);
     R.sy1 = clampi((y1 + 1) * R.s - 1, 0, R.t->h * R.s - 1);
-    R.cull_on = cmd[0x1D] & 1; R.cull_cw = cmd[0x9B] & 1;
+    /* Cull direction: in screen space (y down) the PSP's CULL bit names the winding that is KEPT,
+       so the dropped winding is the other one. Read the wrong way round, every surface drawn
+       one-sided vanished (Coruscant's floors and shop fronts) and models showed their insides
+       (Rianna's face through the back of her head). Checked: with this, the picture matches
+       the one drawn with no culling at all. */
+    R.cull_on = cmd[0x1D] & 1; R.cull_cw = !(cmd[0x9B] & 1);
     g_state_dirty = 1;
 }
 

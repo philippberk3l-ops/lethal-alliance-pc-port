@@ -329,7 +329,8 @@ static void gd_add_triangle(const Vtx *a, const Vtx *b, const Vtx *c, int throug
     const Raster *Q = &g_gb_state;
     float area = (b->x - a->x) * (c->y - a->y) - (b->y - a->y) * (c->x - a->x);
     if (area == 0) return;
-    if (!through && Q->cull_on) {
+    static int no_cull = -1; if (no_cull < 0) no_cull = getenv("NATIVE_NO_CULL") != NULL;
+    if (!through && Q->cull_on && !no_cull) {
         int cw = area < 0;
         if (Q->cull_cw ? !cw : cw) return;
     }

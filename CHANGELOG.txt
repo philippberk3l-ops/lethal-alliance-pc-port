@@ -1,5 +1,12 @@
 Lethal Alliance PC - changes
 
+0.4.4
+- Floors, walls and models no longer go missing or see-through: the PSP's backface culling
+  was read the wrong way round, so every one-sided surface was thrown away when it faced
+  the camera and kept when it faced away. Coruscant's street floor and shop fronts were
+  missing (Rianna walked on nothing), and models showed their insides (her face seen through
+  the back of her head). The picture now matches the one drawn with no culling at all.
+
 0.4.3
 - F12 saves a bug report in bug_reports (next to the game): a screenshot, every picture buffer,
   and the list of everything drawn in the next 3 frames. Press it where something shows
