@@ -91,6 +91,19 @@ static void learn(CPU *c, u32 addr, const char *how)
     if (f) { fprintf(f, "%08X\n", addr); fclose(f); }
     rt_log("learned new code at %08X (%s, ra=%08X); exiting so it can be translated", addr, how, c->r[31]);
     rt_shutdown();
+    /* Started by hand, not by the launcher: hand over to it, so it builds the new code in and starts again. */
+    if (!getenv("NATIVE_LAUNCHER")) {
+        char exe[MAX_PATH], cmd[MAX_PATH + 16];
+        snprintf(exe, sizeof exe, "%s\\LethalAlliancePC.exe", g_exe_dir);
+        snprintf(cmd, sizeof cmd, "\"%s\" --play", exe);
+        STARTUPINFOA si = {0};
+        PROCESS_INFORMATION pi = {0};
+        si.cb = sizeof si;
+        if (GetFileAttributesA(exe) != INVALID_FILE_ATTRIBUTES &&
+            CreateProcessA(exe, cmd, NULL, NULL, FALSE, CREATE_NEW_CONSOLE, NULL, g_exe_dir, &si, &pi)) {
+            CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        }
+    }
     ExitProcess(76);
 }
 

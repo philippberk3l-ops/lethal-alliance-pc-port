@@ -1,0 +1,9 @@
+Lethal Alliance PC - changes
+
+0.1.0
+- First version: the game starts from your own ISO, shows the title screen and the menus
+  (profiles, create profile).
+- LethalAlliancePC.exe builds the game the first time and starts it; LethalAllianceMenu.exe is the
+  start menu with the settings (picture size, shape, textures, screen, language).
+- Known: the processor draws everything, so menus are slow at 2x picture size and up. Choose
+  "PSP 480x272" in the start menu's settings for the most speed until drawing is spread over all cores.

@@ -25,6 +25,15 @@ Put this folder next to your ISO, then run:
 python LethalAlliancePC_update\build.py
 ```
 
+## Launcher and start menu
+
+Like the other ports, there are two programs for players:
+
+- `LethalAlliancePC.exe` (`launcher.py`, packed with PyInstaller): put it next to the ISO and double-click it. It builds the game the first time, then starts it. When the game reaches code that wasn't translated yet, it closes with code 76; the launcher builds that code in and starts the game again by itself.
+- `LethalAllianceMenu.exe` (`menu.c`): the start menu, with picture size, shape, textures, screen and language, the controls, and a rebuild button.
+
+`python LethalAlliancePC_update/make_release.py <out folder>` makes both, plus a zip and SHA256SUMS.txt.
+
 ## Legal
 
 This is an unofficial fan project. It is not affiliated with, endorsed by or sponsored by Lucasfilm, LucasArts, Disney, Sony or any other rights holder. Star Wars and all related names and marks belong to their owners. PSP is a trademark of Sony Interactive Entertainment.
