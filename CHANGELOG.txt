@@ -1,5 +1,12 @@
 Lethal Alliance PC - changes
 
+0.3.0
+- The game now gets past the menu: New Game starts the first level (Coruscant) and you can play.
+  The game changes level by restarting itself with the next level's name, which the disc's loader
+  hands over in a memory block; the PC version now sets up and keeps that block the same way.
+- Profiles: the save-size check looks in the right folder.
+- Videos (intro and cutscenes) are skipped for now instead of hanging the game.
+
 0.2.0
 - Much faster: drawing goes through Direct3D 11 on WARP, Microsoft's renderer that runs on the
   processor's cores (the graphics card is not used). The menus run at the game's full 30 frames a

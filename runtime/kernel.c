@@ -81,7 +81,7 @@ static void perf_report(void)
       rt_log("perf: %.1f Mpixels/s, %.0f draws/s, %.0f flushes/s (%.0f jobs each), drawing %.0f ms/s", g_perf_pixels / sec / 1e6, g_perf_prims / sec,
              g_perf_flushes / sec, g_perf_flushes ? (double)g_perf_jobs / g_perf_flushes : 0, g_perf_flush_us / sec / 1000);
       g_perf_pixels = g_perf_prims = 0; g_perf_flushes = g_perf_flush_us = g_perf_jobs = 0;
-      { extern u64 g_flush_why[64]; char b[256]; int o = 0; for (int i = 0; i < 64; i++) if (g_flush_why[i]) { o += snprintf(b + o, sizeof b - o, " %d:%llu", i, (unsigned long long)g_flush_why[i]); g_flush_why[i] = 0; } rt_log("flush reasons:%s", b); }
+      { extern u64 g_flush_why[64]; char b[256] = ""; int o = 0; for (int i = 0; i < 64; i++) if (g_flush_why[i]) { o += snprintf(b + o, sizeof b - o, " %d:%llu", i, (unsigned long long)g_flush_why[i]); g_flush_why[i] = 0; } rt_log("flush reasons:%s", b); }
       { extern u64 g_perf_tex_us, g_perf_vtx_us; rt_log("GE prep: textures %.0f ms/s, vertices %.0f ms/s", g_perf_tex_us / sec / 1000, g_perf_vtx_us / sec / 1000); g_perf_tex_us = g_perf_vtx_us = 0; } }
     rt_log("perf: %.0f vblank/s, %.0f game frames/s | per second: GE %.0f ms (VRAM checks %.0f), present %.0f ms, sas %.0f ms, idle %.0f ms, game code+rest %.0f ms",
            (vblanks - vb0) / sec, g_perf_flips / sec, g_perf_ge / sec / 1000, g_perf_check / sec / 1000,
@@ -519,6 +519,8 @@ void kernel_init(const ModuleDesc *m, int argc, char **argv)
     int n = snprintf(args, sizeof args, "disc0:/PSP_GAME/USRDIR/SYSTEM/STARWARS_PSP.PRX");
     n++;
     const char *default_game_args(void);
+    int loader_prepare(void);
+    loader_prepare();
     const char *opts = g_set_args[0] ? g_set_args : default_game_args();
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--args") && i + 1 < argc) opts = argv[i + 1];

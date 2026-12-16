@@ -213,6 +213,7 @@ void input_script(const char *spec)
         {"select", PSP_SELECT}, {"start", PSP_START}, {"up", PSP_UP}, {"right", PSP_RIGHT},
         {"down", PSP_DOWN}, {"left", PSP_LEFT}, {"l", PSP_L}, {"r", PSP_R},
         {"triangle", PSP_TRI}, {"circle", PSP_CIRCLE}, {"cross", PSP_CROSS}, {"square", PSP_SQUARE},
+        {"sup", 1u << 28}, {"sdown", 1u << 29}, {"sleft", 1u << 30}, {"sright", 1u << 31},   /* left stick */
         {"shot", 0}};                                   /* shot@T: only a screenshot */
     g_t0 = now_s();
     char buf[1024];
@@ -253,6 +254,11 @@ void input_read(u32 *buttons, u8 *lx, u8 *ly, u8 *rx, u8 *ry)
 {
     u32 b = script_buttons();
     int ax = 0, ay = 0;
+    if (b & (1u << 28)) ay -= 127;
+    if (b & (1u << 29)) ay += 127;
+    if (b & (1u << 30)) ax -= 127;
+    if (b & (1u << 31)) ax += 127;
+    b &= 0x0FFFFFFF;
     if (GetForegroundWindow() == g_hwnd) {
         /* keyboard: WASD move, arrows d-pad, J/K/L/I = Square/Cross/Circle/Triangle */
         if (g_keys['W']) ay -= 127;

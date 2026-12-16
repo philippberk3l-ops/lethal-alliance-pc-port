@@ -26,6 +26,72 @@ const char *default_game_args(void)
     return buf;
 }
 
+/* ------------------------------------------------------------------ the disc loader's block
+
+   On the PSP a small loader (BOOT.BIN) starts the game. The game keeps a block in its own
+   memory (pointer at 08C16CB4) that the loader carries across restarts: a marker, the
+   next start options (the level to load, language) and "travel data" (the player's state
+   between levels). To start a level the game fills in the block and starts itself again.
+   Here the block is set up at the first start as the loader leaves it, saved to a file
+   when the game restarts itself (LoadExec), and put back when the new process starts. */
+
+#define LDR_PTR    0x08C16CB4u
+#define LDR_MAGIC  0x19771225u
+#define LDR_SIZE   0x2754u
+
+static void travel_path(char *out, size_t n) { snprintf(out, n, "%s\\LethalAlliancePC_build\\travel.bin", g_exe_dir); }
+
+/* called after the game is loaded, before it starts; returns 1 when a saved block was
+   put back (the game restarted itself for a new level) */
+int loader_prepare(void)
+{
+    u32 lp = LW(LDR_PTR);
+    if (lp < 0x08800000u || lp > 0x09F00000u) return 0;
+    char tp[MAX_PATH];
+    travel_path(tp, sizeof tp);
+    FILE *f = fopen(tp, "rb");
+    if (f) {
+        size_t got = fread(PTR(lp), 1, LDR_SIZE, f);
+        fclose(f);
+        DeleteFileA(tp);
+        if (got == LDR_SIZE && LW(lp) == LDR_MAGIC) {
+            rt_log("loader block restored: starting \"%s\"", (char *)PTR(lp + 0xC));
+            return 1;
+        }
+    }
+    /* first start: what the game's own set-up (088084DC with 1) writes */
+    memset(PTR(lp), 0, LDR_SIZE);
+    SW(lp, LDR_MAGIC);
+    SW(lp + 4, LDR_SIZE);
+    static const u32 langcode[] = {0, 0, 1, 4, 2, 3};      /* en en fr sp ge it -> game codes */
+    SW(lp + 0x2210, g_language >= 1 && g_language <= 5 ? langcode[g_language] : 0);
+    SW(lp + 0x26B0, LW(0x08BA41F8));
+    SB(lp + 0x26B4, *(u8 *)PTR(0x08BA421D));
+    SB(lp + 0x26B5, *(u8 *)PTR(0x08BA421C));
+    const char *opts = default_game_args();
+    snprintf((char *)PTR(lp + 0xC), 0x200, "%s", opts);
+    SW(lp + 8, (u32)strlen(opts));
+    /* the travel defaults the game sets when no loader is present */
+    SW(lp + 0x2224, 100); SW(lp + 0x2228, 100); SW(lp + 0x222C, 100); SW(lp + 0x2230, 100);
+    SW(lp + 0x2234, 50); SW(lp + 0x2220, 1); SW(lp + 0x221C, 12);
+    return 0;
+}
+
+/* LoadExec of the game itself: keep the block for the new process and return its options */
+static const char *loader_save(void)
+{
+    u32 lp = LW(LDR_PTR);
+    if (lp < 0x08800000u || lp > 0x09F00000u || LW(lp) != LDR_MAGIC) return NULL;
+    char tp[MAX_PATH];
+    travel_path(tp, sizeof tp);
+    { char d[MAX_PATH]; snprintf(d, sizeof d, "%s\\LethalAlliancePC_build", g_exe_dir); CreateDirectoryA(d, NULL); }
+    FILE *f = fopen(tp, "wb");
+    if (!f) return NULL;
+    fwrite(PTR(lp), 1, LDR_SIZE, f);
+    fclose(f);
+    return (const char *)PTR(lp + 0xC);
+}
+
 /* ------------------------------------------------------------------ settings */
 
 void settings_load(void)
@@ -117,6 +183,11 @@ u32 ctrl_ReadBufferPositive(CPU *c)
         u32 p = A(0) + 16 * i, buttons;
         u8 lx, ly, rx, ry;
         input_read(&buttons, &lx, &ly, &rx, &ry);
+        if (getenv("NATIVE_LOG_INPUT")) {                       /* test runs: every change the game sees */
+            static u32 last = 0xFFFFFFFF;
+            u32 now = buttons | (u32)lx << 16 | (u32)ly << 24;
+            if (now != last) { rt_log("pad: buttons %04X stick %d,%d (mode %u, %d samples)", buttons, lx, ly, g_ctrl_mode, n); last = now; }
+        }
         SW(p, (u32)now_us());
         SW(p + 4, buttons);
         SB(p + 8, g_ctrl_mode ? lx : 128);
@@ -187,6 +258,11 @@ u32 power_CpuFreq(CPU *c) { return 333; }
 
 u32 k_VolatileMemLock(CPU *c)
 {
+    if (getenv("NATIVE_LOG_TRAVEL")) {
+        u32 lp = LW(0x08c16cb4);
+        rt_log("travel: loader %08X magic %08X len %u cmd \"%.200s\" | args \"%.200s\" | flag4258 %u",
+               lp, LW(lp), LW(lp + 8), (char *)PTR(lp + 0xC), (char *)PTR(0x08c14120), LW(0x08ba4258));
+    }
     if (A(1)) SW(A(1), 0x08400000u);
     if (A(2)) SW(A(2), 0x00400000u);
     return 0;
@@ -226,12 +302,18 @@ u32 exec_LoadExec(CPU *c)
             opts[n] = 0;
         }
     }
+    { const char *lo = loader_save(); if (lo) snprintf(opts, sizeof opts, "%s", lo); }
     rt_log("LoadExec %s with options \"%s\"", path, opts);
     if (strstr(path, "_M.PRX") || strstr(path, "_m.prx"))
         rt_log("note: the _M program is not translated; starting the main program instead");
     char exe[MAX_PATH], cmd[2048];
     GetModuleFileNameA(NULL, exe, sizeof exe);
-    snprintf(cmd, sizeof cmd, "\"%s\" --args \"%s\"", exe, opts);
+    int cn = snprintf(cmd, sizeof cmd, "\"%s\" --args \"%s\"", exe, opts);
+    /* keep the other command-line switches (test runs: --mute, --seconds) */
+    for (int i = 1; i < __argc && cn < (int)sizeof cmd - 64; i++) {
+        if (!strcmp(__argv[i], "--args") || !strcmp(__argv[i], "--press")) { i++; continue; }
+        cn += snprintf(cmd + cn, sizeof cmd - cn, " \"%s\"", __argv[i]);
+    }
     STARTUPINFOA si = { sizeof si };
     PROCESS_INFORMATION pi;
     if (CreateProcessA(exe, cmd, NULL, NULL, FALSE, 0, NULL, g_exe_dir, &si, &pi)) {
@@ -297,6 +379,7 @@ static u32 sd_do(u32 prm)
     sd_folder(dir, sizeof dir, prm, save);
     snprintf(path, sizeof path, "%s\\%s", dir, file);
     rt_log("save data: mode %d, %s", mode, path);
+    if (LW(prm + 0x60)) { char nm[24] = {0}; memcpy(nm, PTR(LW(prm + 0x60)), 20); rt_log("  list starts with \"%s\", saveName \"%s\"", nm, (char *)PTR(prm + 0x4C)); }
     switch (mode) {
     case 0: case 2: case 4: {                              /* load */
         FILE *f = fopen(path, "rb");
@@ -329,12 +412,35 @@ static u32 sd_do(u32 prm)
         DeleteFileA(path);
         RemoveDirectoryA(dir);
         return 0;
-    case 8: {                                              /* sizes: report plenty of room */
+    case 8: {                                              /* sizes: free space, and the size of one save */
         u32 msf = LW(prm + 0x5D0), msd = LW(prm + 0x5D4), ud = LW(prm + 0x5D8);
+        u32 ret = 0;
         if (msf) { SW(msf, 0x8000); SW(msf + 4, 0x10000); SW(msf + 8, 0x200000); strcpy((char *)PTR(msf + 12), "2 GB"); }
-        if (msd) { SW(msd + 0x24, GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES ? 0 : 1); }
+        if (msd) {
+            /* the save asked about is named in msData itself (game name + save name), not in the
+               main parameters: look in that folder and add up its files */
+            char g[16] = {0}, sn[24] = {0}, d[MAX_PATH], pat[MAX_PATH];
+            memcpy(g, PTR(msd), 13); memcpy(sn, PTR(msd + 16), 20);
+            if (!strcmp(sn, "<>")) sn[0] = 0;
+            snprintf(d, sizeof d, "%s\\LethalAlliancePC_saves\\PSP\\SAVEDATA\\%s%s", g_exe_dir, g, sn);
+            snprintf(pat, sizeof pat, "%s\\*", d);
+            u64 total = 0; int found = 0;
+            WIN32_FIND_DATAA fd; HANDLE h = FindFirstFileA(pat, &fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                do if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) { found = 1; total += ((u64)fd.nFileSizeHigh << 32 | fd.nFileSizeLow); }
+                while (FindNextFileA(h, &fd));
+                FindClose(h);
+            }
+            u32 clusters = found ? (u32)((total + 0x7FFF) / 0x8000) + 1 : 0, kb = clusters * 32;
+            SW(msd + 0x24, clusters); SW(msd + 0x28, kb);
+            snprintf((char *)PTR(msd + 0x2C), 8, "%u KB", kb);
+            SW(msd + 0x34, kb); snprintf((char *)PTR(msd + 0x38), 8, "%u KB", kb);
+            rt_log("save data sizes: %s%s %s", g, sn, found ? "exists" : "does not exist");
+            { char hx[200]; int o = 0; for (int i = 0; i < 0x24; i++) o += snprintf(hx + o, sizeof hx - o, "%02X", *(u8 *)PTR(msd + i)); rt_log("  msData %s", hx); }
+            if (!found) ret = 0x801103C8u;                  /* no data */
+        }
         if (ud) { SW(ud, 64); SW(ud + 4, 2048); strcpy((char *)PTR(ud + 8), "2 MB"); SW(ud + 16, 2048); strcpy((char *)PTR(ud + 20), "2 MB"); }
-        return 0;
+        return ret;
     }
     }
     rt_log("save data mode %d is not handled", mode);
@@ -423,21 +529,55 @@ void wait_timed_out(Thread *t) { }
    moves on as if the video had finished. */
 u32 mpeg_QueryMemSize(CPU *c) { return 0x10000; }
 u32 mpeg_RingbufferQueryMemSize(CPU *c) { return A(0) * 2048u; }
+/* Videos are not decoded yet. The ring buffer still works like the PSP's (layout as
+   SceMpegRingbuffer): putting data calls the game's reader, taking video or audio drains
+   it, so the game reads the whole movie file quickly, sees the stream end and goes on. */
+static u32 g_mpeg_rb;
 u32 mpeg_RingbufferConstruct(CPU *c)
 {
     u32 rb = A(0);
-    memset(PTR(rb), 0, 0x30);
-    SW(rb + 0, A(1));        /* packets */
-    SW(rb + 0x14, A(1));     /* free packets */
-    SW(rb + 0x18, A(2));     /* data */
-    SW(rb + 0x1C, A(3));     /* size */
-    SW(rb + 0x20, A(4));     /* fill callback */
-    SW(rb + 0x24, A(5));     /* callback argument */
+    memset(PTR(rb), 0, 0x2C);
+    SW(rb + 0x00, A(1));     /* packets */
+    SW(rb + 0x10, 2048);     /* packet size */
+    SW(rb + 0x14, A(2));     /* data */
+    SW(rb + 0x18, A(4));     /* fill callback */
+    SW(rb + 0x1C, A(5));     /* callback argument */
+    SW(rb + 0x20, A(2) + A(1) * 2048u);
     return 0;
 }
-u32 mpeg_RingbufferAvailableSize(CPU *c) { return LW(A(0)); }
-u32 mpeg_RingbufferPut(CPU *c) { return 0; }
-u32 mpeg_Create(CPU *c) { if (A(0)) SW(A(0), A(1)); return 0; }
+u32 mpeg_RingbufferAvailableSize(CPU *c)
+{
+    if (getenv("NATIVE_LOG_MPEG")) { u32 pl = A(0) - 0x28; static u32 last; u32 v = LW(pl + 0x1C);
+        if (v != last) { last = v; rt_log("mpeg: read %X of %X, buffered %u", v, LW(LW(pl + 0x170) + 0x108), LW(A(0) + 0x0C)); } }
+    return LW(A(0)) - LW(A(0) + 0x0C);
+}
+u32 mpeg_RingbufferPut(CPU *c)
+{
+    /* videos can't be decoded yet: report a read error, and the game's player marks the
+       movie finished (state 5) and goes on, which skips it */
+    /* videos can't be decoded yet: take every packet as if it was shown at once, so the
+       game's count reaches the movie's size within a second or two and the movie ends */
+    if (!getenv("NATIVE_MPEG_READ")) {
+        static int told; if (!told++) rt_log("videos are skipped for now");
+        u32 want = A(1), avail = LW(A(0)) - LW(A(0) + 0x0C);
+        return want < avail ? want : avail;
+    }
+    u32 rb = A(0), want = A(1), avail = LW(rb) - LW(rb + 0x0C);
+    if (want > avail) want = avail;
+    if (!want || !LW(rb + 0x18)) return 0;
+    u32 got = guest_call(c, LW(rb + 0x18), LW(rb + 0x14), want, LW(rb + 0x1C), 0);
+    if ((s32)got <= 0) return got;
+    if (got > want) got = want;
+    SW(rb + 0x0C, LW(rb + 0x0C) + got);
+    SW(rb + 0x08, LW(rb + 0x08) + got);
+    return got;
+}
+static u32 mpeg_drain(void)
+{
+    if (g_mpeg_rb) { SW(g_mpeg_rb + 0x04, LW(g_mpeg_rb + 0x04) + LW(g_mpeg_rb + 0x0C)); SW(g_mpeg_rb + 0x0C, 0); }
+    return 0x80618001u;                                   /* no more data */
+}
+u32 mpeg_Create(CPU *c) { if (A(0)) SW(A(0), A(1)); g_mpeg_rb = A(3); return 0; }
 u32 mpeg_QueryStreamOffset(CPU *c)
 {
     u8 *h = PTR(A(1));
@@ -452,8 +592,8 @@ u32 mpeg_QueryStreamSize(CPU *c)
 }
 u32 mpeg_RegistStream(CPU *c) { return 0x34340000u | A(1); }
 u32 mpeg_MallocAvcEsBuf(CPU *c) { return 1; }
-u32 mpeg_NoData(CPU *c) { return 0x80618001u; }
-u32 mpeg_AvcDecode(CPU *c) { if (A(4)) SW(A(4), 0); return 0x80618001u; }
+u32 mpeg_NoData(CPU *c) { return mpeg_drain(); }
+u32 mpeg_AvcDecode(CPU *c) { if (A(4)) SW(A(4), 0); return mpeg_drain(); }
 u32 mpeg_QueryAtracEsSize(CPU *c) { if (A(1)) SW(A(1), 2112); if (A(2)) SW(A(2), 8192); return 0; }
 
 /* ------------------------------------------------------------------ networking stand-ins */
