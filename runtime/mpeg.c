@@ -23,6 +23,15 @@
 #define A(n) (c->r[4 + (n)])
 #define NO_DATA 0x80618001u
 
+/* the sound frame last taken: 8-byte header (0F D0, channels and size) and the ATRAC3plus frame */
+static u8 g_snd_frame[4096];
+static size_t g_snd_len;
+void *la_at3p_open(int channels, int block_align);
+void la_at3p_close(void *ctx);
+void la_at3p_reset(void *ctx);
+int la_at3p_decode(void *ctx, const unsigned char *frame, int size, float *left, float *right);
+static void *g_at3; static int g_at3_ch, g_at3_ba;
+
 static int mlog(void) { static int v = -1; if (v < 0) v = getenv("NATIVE_LOG_MPEG") != NULL; return v; }
 
 /* ------------------------------------------------------------------ byte queues */
@@ -363,6 +372,8 @@ u32 mpeg_QueryStreamOffset(CPU *c)
     mpeg_reset();
     dec_restart();
     g_au_ready = 0;
+    la_at3p_reset(g_at3);
+    g_snd_len = 0;
     return 0;
 }
 
@@ -474,6 +485,7 @@ u32 mpeg_GetAtracAu(CPU *c)
     if (s->pos + fsz > s->q.len) return NO_DATA;
     Mark *m = mark_for(s, s->pos);
     u64 pts = m && m->pts != (u64)-1 ? m->pts : 0;
+    if (fsz <= sizeof g_snd_frame) { memcpy(g_snd_frame, b + s->pos, fsz); g_snd_len = fsz; }
     s->pos += fsz;
     { static u64 na; na++; if (mlog() && na % 100 == 0) rt_log("mpeg: sound frame %llu, pts %llu, video frame %llu pts %llu", (unsigned long long)na, (unsigned long long)pts, (unsigned long long)g_frames_in, (unsigned long long)g_au_pts); }
     write_au(au, pts, (u32)fsz);
@@ -481,11 +493,37 @@ u32 mpeg_GetAtracAu(CPU *c)
     return 0;
 }
 
-/* sceMpegAtracDecode(mpeg, au, buffer, init): 2048 stereo samples. Sound isn't decoded
-   yet (ATRAC3plus): silence. */
+/* sceMpegAtracDecode(mpeg, au, buffer, init): the frame as 2048 stereo 16-bit samples */
 u32 mpeg_AtracDecode(CPU *c)
 {
-    if (A(2)) memset(PTR(A(2)), 0, 2048 * 4);
+    u32 out = A(2);
+    if (!out) return 0;
+    s16 *o = (s16 *)PTR(out);
+    memset(o, 0, 2048 * 4);
+    if (g_snd_len < 16) return 0;
+    const u8 *h = g_snd_frame;
+    int ch = (h[2] >> 2) & 7, ba = (((h[2] & 3) << 8) | h[3]) * 8 + 8;
+    if (ch < 1 || ch > 2) ch = 2;
+    if (ba > (int)g_snd_len - 8) return 0;
+    if (!g_at3 || ch != g_at3_ch || ba != g_at3_ba) {
+        la_at3p_close(g_at3);
+        g_at3 = la_at3p_open(ch, ba);
+        g_at3_ch = ch; g_at3_ba = ba;
+        if (!g_at3) { rt_log("mpeg: ATRAC3plus decoder did not start (%d channels, %d bytes a frame)", ch, ba); return 0; }
+    }
+    static float L[2048 + 64], R[2048 + 64];
+    int n = la_at3p_decode(g_at3, h + 8, ba, L, R);
+    if (n < 0) { if (mlog()) rt_log("mpeg: bad sound frame (%d)", n); return 0; }
+    if (n > 2048) n = 2048;
+    for (int i = 0; i < n; i++) {
+        float l = L[i], r = ch == 2 ? R[i] : L[i];
+        int a = (int)(l * 32768.0f), b = (int)(r * 32768.0f);
+        o[2 * i] = (s16)(a > 32767 ? 32767 : a < -32768 ? -32768 : a);
+        o[2 * i + 1] = (s16)(b > 32767 ? 32767 : b < -32768 ? -32768 : b);
+    }
+    { static FILE *dump; static int tried; const char *dp;    /* NATIVE_DUMP_MOVIE_SOUND=file: raw 16-bit stereo, for checking */
+      if (!tried) { tried = 1; if ((dp = getenv("NATIVE_DUMP_MOVIE_SOUND"))) dump = fopen(dp, "wb"); }
+      if (dump) { fwrite(o, 4, (size_t)n, dump); fflush(dump); } }
     return 0;
 }
 

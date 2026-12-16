@@ -1,5 +1,11 @@
 Lethal Alliance PC - changes
 
+0.4.1
+- Movies have sound: their ATRAC3plus sound is decoded with the ATRAC3+ decoder from FFmpeg, in
+  the standalone form PPSSPP keeps (runtime/at3, LGPL 2.1 or later; licence text included).
+- Releases now carry the whole runtime folder (0.2.0 to 0.4.0 left out the Direct3D part,
+  ge_d3d.inc, which only mattered on a PC without the source folder).
+
 0.4.0
 - Movies play: the intro crawl and the cutscenes are decoded with Windows' own H.264 decoder
   (Media Foundation, part of Windows; nothing extra to install). L or R (keyboard Q or E) skips

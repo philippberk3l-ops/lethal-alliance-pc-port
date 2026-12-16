@@ -35,6 +35,10 @@ CFLAGS = ["-target", "x86_64-windows-gnu", "-march=x86_64_v3", "-O2", "-fwrapv",
           "-gline-tables-only", "-I", RUNTIME, "-Wno-everything"]
 RUNTIME_FLAGS = CFLAGS[:-1] + ["-Wall", "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable",
                                "-Wno-missing-braces"]
+# the ATRAC3plus decoder (movie sound): PPSSPP's standalone copy of FFmpeg's, C++ (runtime/at3)
+AT3 = os.path.join(RUNTIME, "at3")
+CXXFLAGS = ["-target", "x86_64-windows-gnu", "-march=x86_64_v3", "-O2", "-fno-exceptions", "-fno-rtti",
+            "-I", AT3, "-I", os.path.join(AT3, "shim"), "-w"]
 LIBS = ["-lwinmm", "-lgdi32", "-luser32", "-ld3d11", "-ld3dcompiler_47", "-ldxguid", "-lmfplat", "-lmfuuid", "-lole32"]
 
 
@@ -64,7 +68,7 @@ def fingerprint(iso):
     h = hashlib.sha1()
     st = os.stat(iso)
     h.update(f"{os.path.basename(iso)} {st.st_size} {int(st.st_mtime)}".encode())
-    for p in [os.path.join(HERE, "psp2c.py"), LEARNED, *sorted(glob.glob(os.path.join(RUNTIME, "*")))]:
+    for p in [os.path.join(HERE, "psp2c.py"), LEARNED, *sorted(glob.glob(os.path.join(RUNTIME, "**", "*"), recursive=True))]:
         try:
             with open(p, "rb") as f:
                 h.update(os.path.basename(p).encode() + b"\0" + f.read())
@@ -128,13 +132,18 @@ def build(clean=False):
         obj = os.path.join(BUILD, "rt_" + os.path.basename(src)[:-2] + ".o")
         if needs(src, obj, headers):
             jobs.append((src, obj, RUNTIME_FLAGS))
+    at3_headers = glob.glob(os.path.join(AT3, "*.h")) + glob.glob(os.path.join(AT3, "shim", "**", "*.h"), recursive=True)
+    for src in sorted(glob.glob(os.path.join(AT3, "*.cpp"))):
+        obj = os.path.join(BUILD, "at3_" + os.path.basename(src)[:-4] + ".o")
+        if needs(src, obj, at3_headers):
+            jobs.append((src, obj, CXXFLAGS))
     if jobs:
         n = os.cpu_count() or 2
         print(f"2/3 Compiling {len(jobs)} files, {n} at a time...")
 
         def compile_one(job):
             src, obj, flags = job
-            r = subprocess.run([zig, "cc", *flags, "-c", src, "-o", obj + ".tmp"], capture_output=True, text=True,
+            r = subprocess.run([zig, "c++" if src.endswith(".cpp") else "cc", *flags, "-c", src, "-o", obj + ".tmp"], capture_output=True, text=True,
                                creationflags=BELOW_NORMAL)
             if not r.returncode:
                 os.replace(obj + ".tmp", obj)
@@ -159,7 +168,7 @@ def build(clean=False):
     print("3/3 Linking...")
     objs = sorted(glob.glob(os.path.join(BUILD, "*.o")))
     exe_tmp = EXE[:-4] + ".new.exe"
-    r = subprocess.run([zig, "cc", "-target", "x86_64-windows-gnu", *objs, *LIBS, "-o", exe_tmp], capture_output=True, text=True,
+    r = subprocess.run([zig, "c++", "-target", "x86_64-windows-gnu", *objs, *LIBS, "-o", exe_tmp], capture_output=True, text=True,
                        creationflags=BELOW_NORMAL)
     if r.returncode:
         print(r.stdout + r.stderr)

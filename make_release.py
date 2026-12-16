@@ -34,11 +34,12 @@ def main(out):
     os.makedirs(out, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         bundle = os.path.join(tmp, "bundle")
-        os.makedirs(os.path.join(bundle, "runtime"))
+        os.makedirs(bundle)
         for rel in INSIDE:
             shutil.copyfile(os.path.join(HERE, rel), os.path.join(bundle, rel))
-        for p in glob.glob(os.path.join(HERE, "runtime", "*.[ch]")):
-            shutil.copyfile(p, os.path.join(bundle, "runtime", os.path.basename(p)))
+        # the whole runtime folder: .c .h .inc, and at3/ (the movie sound decoder with its licence)
+        shutil.copytree(os.path.join(HERE, "runtime"), os.path.join(bundle, "runtime"),
+                        ignore=shutil.ignore_patterns("__pycache__", "*.o"))
         subprocess.run([sys.executable, "-m", "PyInstaller", "--onefile", "--console", "--noconfirm", "--name", "LethalAlliancePC",
                         "--add-data", f"{bundle}{os.pathsep}bundle", "--distpath", out,
                         "--workpath", os.path.join(tmp, "work"), "--specpath", tmp, os.path.join(HERE, "launcher.py")], check=True)
