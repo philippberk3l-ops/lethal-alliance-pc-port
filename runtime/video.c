@@ -39,7 +39,7 @@ static void toggle_fullscreen(void)
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m) {
-    case WM_CLOSE: g_closed = 1; return 0;
+    case WM_CLOSE: rt_log("window: close requested"); g_closed = 1; return 0;
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
         if (w == VK_RETURN && (GetKeyState(VK_MENU) & 0x8000)) { toggle_fullscreen(); return 0; }
         if (w == VK_F11) { toggle_fullscreen(); return 0; }

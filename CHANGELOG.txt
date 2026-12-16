@@ -1,5 +1,18 @@
 Lethal Alliance PC - changes
 
+0.4.2
+- Much smoother in a window: the picture is handed to Windows with the flip model instead of
+  the old blit model, which made Windows copy every frame once more. At scale 4 in a window the
+  first Coruscant area went from about 7 to 20-24 frames per second.
+- Walls and floors no longer let things behind them show through: depth was cut off at each
+  corner of a triangle, which tilted the depth of big walls near the camera; it is now
+  limited per pixel, as on the PSP.
+- The glow and blur work buffers are drawn at the PSP's own size (a blur gains nothing from
+  more pixels), and the game's effects read other render targets directly instead of copying
+  them first.
+- native_log.txt says why the game stopped (window closed, game quit) and, each second, how
+  long handing pictures to the window took.
+
 0.4.1
 - Movies have sound: their ATRAC3plus sound is decoded with the ATRAC3+ decoder from FFmpeg, in
   the standalone form PPSSPP keeps (runtime/at3, LGPL 2.1 or later; licence text included).

@@ -140,6 +140,7 @@ void settings_load(void)
 /* ------------------------------------------------------------------ display */
 
 static u32 g_fb_addr = 0x04000000u, g_fb_stride = 512, g_fb_fmt = 3;
+static u32 g_shown[4];
 
 u32 disp_SetMode(CPU *c) { return 0; }
 u32 disp_SetFrameBuf(CPU *c)
@@ -147,8 +148,11 @@ u32 disp_SetFrameBuf(CPU *c)
     g_perf_flips++;
     { extern int ge_dumping(void); if (ge_dumping()) rt_log("flip -> %08X stride %d format %d sync %d", A(0), A(1), A(2), A(3)); }
     if (A(0)) { g_fb_addr = A(0); g_fb_stride = A(1); g_fb_fmt = A(2); }
+    if (A(0)) { int i; for (i = 0; i < 4 && g_shown[i] && g_shown[i] != (0x04000000u | (A(0) & 0x1FFFFF)); i++); if (i < 4) g_shown[i] = 0x04000000u | (A(0) & 0x1FFFFF); }
     return 0;
 }
+/* has the game ever shown this VRAM address on screen (a picture, not a work buffer)? */
+int disp_was_shown(u32 addr) { for (int i = 0; i < 4; i++) if (g_shown[i] == addr) return 1; return addr == (0x04000000u | (g_fb_addr & 0x1FFFFF)); }
 u32 disp_GetFrameBuf(CPU *c)
 {
     if (A(0)) SW(A(0), g_fb_addr);

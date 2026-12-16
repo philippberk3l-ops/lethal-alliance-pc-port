@@ -44,6 +44,9 @@ typedef struct {
     int queued;                      /* has draws waiting in the queue */
     struct GdTarget *gd;             /* Direct3D copy (when drawing with Direct3D) */
     int gpu_dirty;                   /* drawn in Direct3D since VRAM was last written */
+    /* work buffers for effects (glow, blur): only ever drawn with 2D copies of other targets.
+       Those are drawn at the PSP's own size: a blur gains nothing from more pixels. */
+    int post_draws, not_post;
 } Target;
 
 #define MAX_TARGETS 24
@@ -184,7 +187,14 @@ static Target *get_target(u32 addr, int stride, int fmt)
 {
     addr = 0x04000000u | (addr & 0x1FFFFF);
     Target *t = find_target(addr);
-    if (t && t->stride == stride && t->fmt == fmt && t->s == g_set.scale) { t->last_used = g_frame; return t; }
+    int want = g_set.scale;
+    int post_draws = 0, not_post = 0;
+    if (t) {
+        int disp_was_shown(u32 addr);
+        post_draws = t->post_draws; not_post = t->not_post;
+        if (g_gd && post_draws >= 16 && !not_post && !disp_was_shown(addr) && !getenv("NATIVE_FULL_POST")) want = 1;
+    }
+    if (t && t->stride == stride && t->fmt == fmt && t->s == want) { t->last_used = g_frame; return t; }
     ge_flush_r(3);                                  /* queued draws may still use the target being replaced */
     if (!t) {
         Target *old = NULL;
@@ -197,7 +207,8 @@ static Target *get_target(u32 addr, int stride, int fmt)
     free(t->color); free(t->depth);
     if (t->gd) gd_target_free(t->gd);
     memset(t, 0, sizeof *t);
-    t->addr = addr; t->stride = stride ? stride : 512; t->fmt = fmt; t->s = g_set.scale;
+    t->addr = addr; t->stride = stride ? stride : 512; t->fmt = fmt; t->s = want;
+    if (want != g_set.scale) { t->post_draws = post_draws; t->not_post = not_post; }
     t->w = t->stride > 512 ? 512 : t->stride;
     if (t->w > 480) t->w = 480;
     t->h = t->stride >= 480 ? 272 : t->stride;
@@ -999,6 +1010,8 @@ static void enqueue(int kind, const Vtx *a, const Vtx *b, const Vtx *c, int thro
     if (g_gd) {
         if (g_state_dirty) { gd_submit(); g_gb_state = R; g_state_dirty = 0; }
         R.t->queued = 1;
+        if (!through || (R.tex_on && !R.tex_rt)) R.t->not_post = 1;
+        else if (R.tex_rt) R.t->post_draws++;
         if (kind == 0) gd_add_triangle(a, b, c, through); else gd_add_sprite(a, b, through);
         return;
     }

@@ -83,6 +83,8 @@ static void perf_report(void)
       g_perf_pixels = g_perf_prims = 0; g_perf_flushes = g_perf_flush_us = g_perf_jobs = 0;
       { extern u64 g_flush_why[64]; char b[256] = ""; int o = 0; for (int i = 0; i < 64; i++) if (g_flush_why[i]) { o += snprintf(b + o, sizeof b - o, " %d:%llu", i, (unsigned long long)g_flush_why[i]); g_flush_why[i] = 0; } rt_log("flush reasons:%s", b); }
       { extern u64 g_perf_tex_us, g_perf_vtx_us, g_tex_fast, g_tex_hash, g_tex_hashbytes, g_tex_decode, g_tex_decodepx; rt_log("GE prep: textures %.0f ms/s, vertices %.0f ms/s | tex/s: %.0f quick, %.0f hashed (%.1f MB), %.0f decoded (%.1f Mpx)", g_perf_tex_us / sec / 1000, g_perf_vtx_us / sec / 1000, g_tex_fast / sec, g_tex_hash / sec, g_tex_hashbytes / sec / 1e6, g_tex_decode / sec, g_tex_decodepx / sec / 1e6); g_perf_tex_us = g_perf_vtx_us = 0; g_tex_fast = g_tex_hash = g_tex_hashbytes = g_tex_decode = g_tex_decodepx = 0; } }
+    { extern void gd_area_report(double); gd_area_report(sec); }
+    { extern u64 g_gd_snaps, g_gd_batches, g_gd_zout, g_gd_present_us; rt_log("draw: %.0f batches/s, %.0f target copies/s, %.0f vertices outside the depth range/s, window handover %.0f ms/s", g_gd_batches / sec, g_gd_snaps / sec, g_gd_zout / sec, g_gd_present_us / 1000.0 / sec); g_gd_snaps = g_gd_batches = g_gd_zout = g_gd_present_us = 0; }
     { extern u64 g_snd_blocks; extern int g_snd_peak; rt_log("sound: %.0f blocks/s, loudest %d", g_snd_blocks / sec, g_snd_peak); g_snd_blocks = 0; g_snd_peak = 0; }
     rt_log("perf: %.0f vblank/s, %.0f game frames/s | per second: GE %.0f ms (VRAM checks %.0f), present %.0f ms, sas %.0f ms, idle %.0f ms, game code+rest %.0f ms",
            (vblanks - vb0) / sec, g_perf_flips / sec, g_perf_ge / sec / 1000, g_perf_check / sec / 1000,
@@ -446,7 +448,7 @@ void vblank_wait(int cb)
 
 /* ------------------------------------------------------------------ the scheduler */
 
-void kernel_quit(void) { g_quit = 1; if (g_cur) to_scheduler(); }
+void kernel_quit(void) { rt_log("kernel: quit requested"); g_quit = 1; if (g_cur) to_scheduler(); }
 
 void kernel_run(void)
 {

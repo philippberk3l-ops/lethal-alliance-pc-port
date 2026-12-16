@@ -487,6 +487,7 @@ int main(int argc, char **argv)
     audio_init();
     kernel_init(&g_module, argc, argv);
     kernel_run();                 /* returns when the game exits */
+    rt_log("the game stopped (window closed or quit)");
     rt_shutdown();
     return 0;
 }

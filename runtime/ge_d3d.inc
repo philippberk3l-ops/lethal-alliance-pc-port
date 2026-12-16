@@ -44,7 +44,9 @@ static IDXGISwapChain *g_swap;
 static ID3D11RenderTargetView *g_back_rtv;
 static int g_swap_w, g_swap_h;
 static UINT g_vb_pos;
-static u64 g_gd_draws;                    /* counts batches drawn: a new picture since the last present? */
+static u64 g_gd_draws;   /* counts batches drawn: a new picture since the last present? */
+u64 g_gd_snaps, g_gd_batches, g_gd_zout, g_gd_present_us;
+static u64 gd_now_us(void) { LARGE_INTEGER f, c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c); return (u64)(c.QuadPart * 1000000.0 / f.QuadPart); }   /* for the speed log */
 #define GD_VB_BYTES (8u << 20)
 
 static const char *g_gd_hlsl =
@@ -285,12 +287,16 @@ static int g_ngb;
 static Raster g_gb_state;                 /* the state the batched vertices are drawn with */
 static GdTex *g_gb_tex;
 
+extern u64 g_gd_zout;
 static void gd_vertex(GdVert *o, const Vtx *v, const Raster *Q, int through, const Vtx *colsrc)
 {
     float W = (float)(Q->t->w * Q->s), H = (float)(Q->t->h * Q->s);
     float iw = through ? 1.0f : v->w, w = iw > 0 ? 1.0f / iw : 1.0f;
+    /* Not clamped here: clamping a corner moves the whole triangle's depth plane, so objects
+       behind a large wall could win the depth test and show through it. With depth clipping
+       off, Direct3D clamps each pixel's depth to 0..1 instead, as the PSP does. */
     float z = v->z / 65535.0f;
-    z = z < 0 ? 0 : z > 1 ? 1 : z;
+    if (!through && (z < 0 || z > 1)) g_gd_zout++;
     o->x = (v->x / W * 2 - 1) * w;
     o->y = (1 - v->y / H * 2) * w;
     o->z = z * w;
@@ -303,6 +309,20 @@ static void gd_vertex(GdVert *o, const Vtx *v, const Raster *Q, int through, con
 }
 
 static void gd_submit(void);
+/* pixels drawn per render target (PSP pixels; times scale^2 on screen), for the speed log */
+static struct { u32 addr; double px; } g_area[8];
+static void gd_count_area(const Target *t, float a)
+{
+    for (int i = 0; i < 8; i++) {
+        if (g_area[i].addr == t->addr || !g_area[i].addr) { g_area[i].addr = t->addr; g_area[i].px += a * t->s * t->s; return; }
+    }
+}
+void gd_area_report(double sec)
+{
+    char b[512]; int n = 0;
+    for (int i = 0; i < 8 && g_area[i].addr; i++) { n += snprintf(b + n, sizeof b - n, " %08X %.1f Mpx/s", g_area[i].addr, g_area[i].px / sec / 1e6); g_area[i].px = 0; g_area[i].addr = 0; }
+    if (n) rt_log("drawn:%s", b);
+}
 
 static void gd_add_triangle(const Vtx *a, const Vtx *b, const Vtx *c, int through)
 {
@@ -314,6 +334,7 @@ static void gd_add_triangle(const Vtx *a, const Vtx *b, const Vtx *c, int throug
         if (Q->cull_cw ? !cw : cw) return;
     }
     if (g_ngb + 3 > GD_BATCH) gd_submit();
+    gd_count_area(Q->t, area < 0 ? -area / 2 : area / 2);
     const Vtx *col = Q->flat ? c : NULL;
     gd_vertex(&g_gb[g_ngb++], a, Q, through, col ? col : a);
     gd_vertex(&g_gb[g_ngb++], b, Q, through, col ? col : b);
@@ -324,6 +345,7 @@ static void gd_add_sprite(const Vtx *a, const Vtx *b, int through)
 {
     const Raster *Q = &g_gb_state;
     if (g_ngb + 6 > GD_BATCH) gd_submit();
+    gd_count_area(Q->t, fabsf((b->x - a->x) * (b->y - a->y)));
     Vtx q[4] = {*b, *b, *b, *b};
     q[0].x = a->x; q[0].y = a->y; q[0].u = a->u; q[0].v = a->v;
     q[1].x = b->x; q[1].y = a->y; q[1].u = b->u; q[1].v = a->v;
@@ -380,8 +402,12 @@ static void gd_submit(void)
     if (Q->tex_on) {
         if (Q->tex_rt && Q->tex_rt->gd) {
             GdTarget *src = Q->tex_rt->gd;
-            if (src->snap_stale) { ID3D11DeviceContext_CopyResource(g_ctx, (ID3D11Resource *)src->snap, (ID3D11Resource *)src->color); src->snap_stale = 0; }
-            srv = src->snap_srv;
+            if (src != g && !getenv("NATIVE_SNAP_ALL")) srv = src->color_srv;   /* another target: read it directly, no copy */
+            else {                                 /* reading the target being drawn: from a copy */
+                if (src->snap_stale) { ID3D11DeviceContext_CopyResource(g_ctx, (ID3D11Resource *)src->snap, (ID3D11Resource *)src->color); src->snap_stale = 0; }
+                srv = src->snap_srv;
+                g_gd_snaps++;
+            }
         } else if (Q->gd_tex) srv = ((GdTex *)Q->gd_tex)->srv;
     }
 
@@ -455,6 +481,7 @@ static void gd_submit(void)
 
     D3D11_VIEWPORT vp = {0, 0, (float)g->W, (float)g->H, 0, 1};
     D3D11_RECT sc = {Q->sx0, Q->sy0, Q->sx1 + 1, Q->sy1 + 1};
+    { ID3D11ShaderResourceView *none[2] = {NULL, NULL}; ID3D11DeviceContext_PSSetShaderResources(g_ctx, 0, 2, none); }
     ID3D11DeviceContext_OMSetRenderTargets(g_ctx, 1, &g->rtv, g->dsv);
     ID3D11DeviceContext_RSSetViewports(g_ctx, 1, &vp);
     ID3D11DeviceContext_RSSetScissorRects(g_ctx, 1, &sc);
@@ -474,9 +501,35 @@ static void gd_submit(void)
     if (k.m3[0]) si &= ~1;                    /* indices can't be blended: read single pixels */
     ID3D11DeviceContext_PSSetSamplers(g_ctx, 0, 1, &g_samp[si]);
     ID3D11DeviceContext_Draw(g_ctx, (UINT)n, first);
+    g_gd_batches++;
     g->snap_stale = 1;
     t->gpu_dirty = 1;
     g_gd_draws++;
+}
+
+/* ------------------------------------------------------------------ speed log: what Direct3D really did */
+
+static ID3D11Query *g_pq;
+static int g_pq_frames;
+u64 g_pq_ps, g_pq_prims, g_pq_frames_done;      /* pixels shaded and triangles drawn, last measured stretch */
+static void gd_stats_tick(void)
+{
+    if (!getenv("NATIVE_GPU_STATS")) return;
+    if (!g_pq) {
+        D3D11_QUERY_DESC qd = {D3D11_QUERY_PIPELINE_STATISTICS, 0};
+        if (FAILED(ID3D11Device_CreateQuery(g_dev, &qd, &g_pq))) return;
+        ID3D11DeviceContext_Begin(g_ctx, (ID3D11Asynchronous *)g_pq);
+        g_pq_frames = 0;
+        return;
+    }
+    if (++g_pq_frames < 30) return;
+    ID3D11DeviceContext_End(g_ctx, (ID3D11Asynchronous *)g_pq);
+    D3D11_QUERY_DATA_PIPELINE_STATISTICS st;
+    while (ID3D11DeviceContext_GetData(g_ctx, (ID3D11Asynchronous *)g_pq, &st, sizeof st, 0) == S_FALSE) SwitchToThread();
+    rt_log("Direct3D, per picture: %.2f M pixels shaded, %.0f triangles drawn (%.0f after clipping)",
+           st.PSInvocations / 30.0 / 1e6, st.CInvocations / 30.0, st.CPrimitives / 30.0);
+    ID3D11DeviceContext_Begin(g_ctx, (ID3D11Asynchronous *)g_pq);
+    g_pq_frames = 0;
 }
 
 /* ------------------------------------------------------------------ the window */
@@ -498,12 +551,20 @@ static int gd_present(Target *t, HWND hwnd, int widescreen)
         sd.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         sd.SampleDesc.Count = 1;
         sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        sd.BufferCount = 1;
+        sd.BufferCount = 2;
         sd.OutputWindow = hwnd;
         sd.Windowed = TRUE;
-        sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+        /* Flip model: the compositor takes the picture as it is, no extra copy through the
+           desktop (the old blit model cost more than drawing the whole frame with WARP). */
+        sd.SwapEffect = getenv("NATIVE_BLIT_PRESENT") ? DXGI_SWAP_EFFECT_DISCARD : DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        if (sd.SwapEffect == DXGI_SWAP_EFFECT_DISCARD) sd.BufferCount = 1;
         if (fa) {
             IDXGIFactory_CreateSwapChain(fa, (IUnknown *)g_dev, &sd, &g_swap);
+            if (!g_swap && sd.SwapEffect != DXGI_SWAP_EFFECT_DISCARD) {   /* older Windows: blit model */
+                sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD; sd.BufferCount = 1;
+                IDXGIFactory_CreateSwapChain(fa, (IUnknown *)g_dev, &sd, &g_swap);
+            }
+            if (g_swap) rt_log("GE: window shown with the %s model", sd.SwapEffect == DXGI_SWAP_EFFECT_DISCARD ? "blit" : "flip");
             IDXGIFactory_MakeWindowAssociation(fa, hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
         }
         GD_RELEASE(fa); GD_RELEASE(ad); GD_RELEASE(dd);
@@ -555,6 +616,9 @@ static int gd_present(Target *t, HWND hwnd, int widescreen)
     ID3D11DeviceContext_Draw(g_ctx, 4, 0);
     ID3D11ShaderResourceView *none = NULL;
     ID3D11DeviceContext_PSSetShaderResources(g_ctx, 0, 1, &none);
-    IDXGISwapChain_Present(g_swap, 0, 0);
+    ID3D11DeviceContext_Flush(g_ctx);
+    { u64 t0 = gd_now_us(); IDXGISwapChain_Present(g_swap, 0, 0); g_gd_present_us += gd_now_us() - t0; }
+    /* flip model: the back buffer's view must be bound again each frame (kept, D3D11 rotates it) */
+    gd_stats_tick();
     return 1;
 }
