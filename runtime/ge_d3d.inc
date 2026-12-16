@@ -425,7 +425,11 @@ static void gd_submit(void)
         if (((Q->rgbmask >> 16) & 255) != 255) wm |= D3D11_COLOR_WRITE_ENABLE_RED;
         if (((Q->rgbmask >> 8) & 255) != 255) wm |= D3D11_COLOR_WRITE_ENABLE_GREEN;
         if ((Q->rgbmask & 255) != 255) wm |= D3D11_COLOR_WRITE_ENABLE_BLUE;
-        if ((!Q->stencil_on || k.m2[2]) && (Q->amaskw >> 24) != 255) wm |= D3D11_COLOR_WRITE_ENABLE_ALPHA;
+        /* Alpha is the PSP's stencil: it changes only through stencil operations. With the stencil
+           test off nothing is written there (as on the PSP and in PPSSPP). Writing the draw's own
+           alpha made blob shadows leave their soft alpha behind, which the game's glow pass then
+           looked up in a colour table: coloured speckles under every character's feet. */
+        if (k.m2[2]) wm |= D3D11_COLOR_WRITE_ENABLE_ALPHA;
     }
     rb->RenderTargetWriteMask = wm;
     rb->SrcBlendAlpha = D3D11_BLEND_ONE; rb->DestBlendAlpha = D3D11_BLEND_ZERO; rb->BlendOpAlpha = D3D11_BLEND_OP_ADD;

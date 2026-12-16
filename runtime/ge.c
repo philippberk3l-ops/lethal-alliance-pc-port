@@ -422,6 +422,23 @@ static TexEntry *get_texture_inner(void)
             }
             o[y * w + x] = p;
         }
+    {   /* NATIVE_DUMP_TEX=<address>: save that texture as decoded, with its palette settings */
+        static const char *want; static int nd;
+        if (!want) want = getenv("NATIVE_DUMP_TEX") ? getenv("NATIVE_DUMP_TEX") : "";
+        if (*want && strtoul(want, NULL, 16) == addr && nd < 4) {
+            char name[64]; snprintf(name, sizeof name, "native_tex_%08X_%d.bmp", addr, nd++);
+            FILE *f = fopen(name, "wb");
+            if (f) {
+                u32 size = 54 + (u32)w * h * 4; u8 hdr[54] = {'B', 'M'};
+                memcpy(hdr + 2, &size, 4); hdr[10] = 54; hdr[14] = 40; memcpy(hdr + 18, &w, 4); s32 nh = -h; memcpy(hdr + 22, &nh, 4);
+                hdr[26] = 1; hdr[28] = 32; fwrite(hdr, 1, 54, f); fwrite(o, 4, (size_t)w * h, f); fclose(f);
+            }
+            u16 *c16 = (u16 *)clut;
+            rt_log("tex dump %s: fmt %d %dx%d bufw %d swz %d clutfmt %06X tex bytes %02X %02X %02X %02X clut16 %04X %04X %04X %04X %04X %04X %04X %04X",
+                   name, fmt, w, h, bufw, swz, cmd[0xC5], PTR(addr)[0], PTR(addr)[1], PTR(addr)[2], PTR(addr)[3],
+                   c16[0], c16[1], c16[2], c16[3], c16[4], c16[5], c16[6], c16[7]);
+        }
+    }
     return slot;
 }
 
@@ -841,9 +858,8 @@ static inline void shade_pixel(const Raster *Q, int x, int y, float z, float r, 
     }
     u32 out = (u32)c[0] << 16 | (u32)c[1] << 8 | (u32)c[2];
     u32 keep = Q->rgbmask;
-    if (Q->stencil_on) out |= dst & 0xFF000000u;           /* alpha holds the stencil */
-    else out |= (u32)c[3] << 24;
-    keep |= Q->stencil_on ? 0xFF000000u : Q->amaskw;
+    out |= dst & 0xFF000000u;           /* alpha holds the stencil: only stencil operations change it */
+    keep |= 0xFF000000u;
     *px = (out & ~keep) | (dst & keep);
     write_through(Q, x, y, *px);
     if (Q->ztest_on && Q->zwrite) *dp = zi;
