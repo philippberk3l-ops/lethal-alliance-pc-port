@@ -33,7 +33,11 @@ BELOW_NORMAL = 0x4000 if os.name == "nt" else 0   # compiling doesn't slow the P
 
 CFLAGS = ["-target", "x86_64-windows-gnu", "-march=x86_64_v3", "-O2", "-fwrapv", "-fno-strict-aliasing",
           "-gline-tables-only", "-I", RUNTIME, "-Wno-everything"]
-RUNTIME_FLAGS = CFLAGS[:-1] + ["-Wall", "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable",
+try:
+    VERSION = open(os.path.join(HERE, "VERSION.txt"), encoding="ascii").read().strip()
+except OSError:
+    VERSION = "dev"
+RUNTIME_FLAGS = CFLAGS[:-1] + [f'-DPORT_VERSION="{VERSION}"', "-Wall", "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable",
                                "-Wno-missing-braces"]
 # the ATRAC3plus decoder (movie sound): PPSSPP's standalone copy of FFmpeg's, C++ (runtime/at3)
 AT3 = os.path.join(RUNTIME, "at3")
@@ -68,7 +72,7 @@ def fingerprint(iso):
     h = hashlib.sha1()
     st = os.stat(iso)
     h.update(f"{os.path.basename(iso)} {st.st_size} {int(st.st_mtime)}".encode())
-    for p in [os.path.join(HERE, "psp2c.py"), LEARNED, *sorted(glob.glob(os.path.join(RUNTIME, "**", "*"), recursive=True))]:
+    for p in [os.path.join(HERE, "psp2c.py"), os.path.join(HERE, "VERSION.txt"), LEARNED, *sorted(glob.glob(os.path.join(RUNTIME, "**", "*"), recursive=True))]:
         try:
             with open(p, "rb") as f:
                 h.update(os.path.basename(p).encode() + b"\0" + f.read())
@@ -122,7 +126,7 @@ def build(clean=False):
     t0 = time.time()
     print("1/3 Translating the game's code to C...")
     translate(iso)
-    headers = glob.glob(os.path.join(RUNTIME, "*.h")) + glob.glob(os.path.join(RUNTIME, "*.inc"))
+    headers = glob.glob(os.path.join(RUNTIME, "*.h")) + glob.glob(os.path.join(RUNTIME, "*.inc")) + [os.path.join(HERE, "VERSION.txt")]
     jobs = []
     for src in sorted(glob.glob(os.path.join(RECOMP, "*.c"))):
         obj = os.path.join(BUILD, os.path.basename(src)[:-2] + ".o")

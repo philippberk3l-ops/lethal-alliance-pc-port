@@ -135,6 +135,7 @@ void settings_load(void)
         else if (!strcmp(line, "log_hle")) g_set.log_hle = n;
     }
     fclose(f);
+    if (getenv("NATIVE_SCALE")) { int n = atoi(getenv("NATIVE_SCALE")); g_set.scale = n < 1 ? 1 : n > 4 ? 4 : n; }   /* test runs */
 }
 
 /* ------------------------------------------------------------------ display */
@@ -146,6 +147,7 @@ u32 disp_SetMode(CPU *c) { return 0; }
 u32 disp_SetFrameBuf(CPU *c)
 {
     g_perf_flips++;
+    { extern void ge_flip_flush(void); ge_flip_flush(); }
     { extern int ge_dumping(void); if (ge_dumping()) rt_log("flip -> %08X stride %d format %d sync %d", A(0), A(1), A(2), A(3)); }
     if (A(0)) { g_fb_addr = A(0); g_fb_stride = A(1); g_fb_fmt = A(2); }
     if (A(0)) { int i; for (i = 0; i < 4 && g_shown[i] && g_shown[i] != (0x04000000u | (A(0) & 0x1FFFFF)); i++); if (i < 4) g_shown[i] = 0x04000000u | (A(0) & 0x1FFFFF); }

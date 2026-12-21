@@ -65,15 +65,37 @@ void video_init(void)
     RECT r = {0, 0, 480 * 2, 272 * 2};
     if (g_set.scale >= 3) { r.right = 480 * 3; r.bottom = 272 * 3; }
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-    g_hwnd = CreateWindowA("LethalAlliancePC", "Star Wars: Lethal Alliance - PC", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+    extern const char g_port_version[];
+    char title[96]; snprintf(title, sizeof title, "Star Wars: Lethal Alliance - PC %s", g_port_version);
+    g_hwnd = CreateWindowA("LethalAlliancePC", title, WS_OVERLAPPEDWINDOW | (getenv("NATIVE_HIDDEN") ? 0 : WS_VISIBLE),      /* NATIVE_HIDDEN=1: test runs without a window on the screen */
                            CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
     g_conv = calloc(512 * 512, 4);
     if (g_set.fullscreen) toggle_fullscreen();
 }
 
+/* Screenshots for test runs. With Direct3D only the game thread may read its pictures back, so
+   another thread (the test timer, --shots) asks for one and the game thread takes it here. */
+static volatile LONG g_shot_req;
+static char g_shot_path[MAX_PATH];
+static HANDLE g_shot_done;
+
+int video_request_shot(const char *path, unsigned wait_ms)
+{
+    if (!g_shot_done) g_shot_done = CreateEventA(NULL, FALSE, FALSE, NULL);
+    snprintf(g_shot_path, sizeof g_shot_path, "%s", path);
+    ResetEvent(g_shot_done);
+    InterlockedExchange(&g_shot_req, 1);
+    return WaitForSingleObject(g_shot_done, wait_ms) == WAIT_OBJECT_0;
+}
+
 void video_pump(void)
 {
     MSG msg;
+    if (g_shot_req) {
+        video_screenshot(g_shot_path);
+        InterlockedExchange(&g_shot_req, 0);
+        SetEvent(g_shot_done);
+    }
     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
         TranslateMessage(&msg);
         DispatchMessageA(&msg);
@@ -102,7 +124,7 @@ void video_screenshot(const char *path)
 {
     { u32 *px; int w, h, sw, sh;
       if (ge_snapshot(&px, &w, &h, &sw, &sh)) { g_last_px = px; g_last_w = w; g_last_h = h; g_last_sw = sw; g_last_sh = sh; } }
-    if (!g_last_px) return;
+    if (!g_last_px || g_last_sw <= 0 || g_last_sh <= 0) return;
     FILE *f = fopen(path, "wb");
     if (!f) return;
     int w = g_last_sw, h = g_last_sh;
@@ -192,11 +214,11 @@ static u8 stick(int v, int invert)
     return (u8)(x < 0 ? 0 : x > 255 ? 255 : x);
 }
 
-/* Scripted presses for test runs: "--press start@25,cross@32.5,down@40" holds each
-   button for a quarter second at that many seconds after launch, and saves a screenshot
+/* Scripted presses for test runs: "--press start@25,cross@32.5,down@40:0.08" holds each
+   button for 0.25 seconds by default (or the duration after ':') and saves a screenshot
    (native_press_N.bmp) just before it. */
 #define MAX_PRESS 64
-static struct { double at; u32 btn; int shot; } g_press[MAX_PRESS];
+static struct { double at, duration; u32 btn; int shot; } g_press[MAX_PRESS];
 static int g_npress;
 static double g_t0;
 
@@ -222,9 +244,15 @@ void input_script(const char *spec)
         char *at = strchr(tok, '@');
         if (!at) continue;
         *at = 0;
+        double duration = 0.25;
+        char *dur = strchr(at + 1, ':');
+        if (dur) { *dur = 0; duration = atof(dur + 1); }
+        if (duration < 0.01) duration = 0.01;
+        if (duration > 1.0) duration = 1.0;
         for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
             if (!_stricmp(tok, names[i].n)) {
                 g_press[g_npress].at = atof(at + 1);
+                g_press[g_npress].duration = duration;
                 g_press[g_npress].btn = names[i].b;
                 g_npress++;
             }
@@ -245,7 +273,7 @@ static u32 script_buttons(void)
             video_screenshot(name);
             rt_log("input script: t=%.1f press %04X (screenshot %s)", t, g_press[i].btn, name);
         }
-        if (t >= g_press[i].at && t < g_press[i].at + 0.25) b |= g_press[i].btn;
+        if (t >= g_press[i].at && t < g_press[i].at + g_press[i].duration) b |= g_press[i].btn;
     }
     return b;
 }
@@ -266,9 +294,82 @@ static void bug_report_key(void)
         snprintf(shot, sizeof shot, "%s.bmp", base);
         video_screenshot(shot);
         ge_bug_report(base);
-        SetWindowTextA(g_hwnd, "Star Wars: Lethal Alliance - PC  (bug report saved)");
+        { extern const char g_port_version[]; char t[128]; snprintf(t, sizeof t, "Star Wars: Lethal Alliance - PC %s  (bug report saved)", g_port_version); SetWindowTextA(g_hwnd, t); }
     }
     was_down = down;
+}
+
+/* An Xbox controller as a PSP: A = Cross (confirm on European PSPs), B = Circle, X = Square, Y = Triangle,
+   Start = START, Back = SELECT, LB or LT = L, RB or RT = R, d-pad, left stick = the PSP's stick. The PSP has
+   no right stick; it is passed on but the game does not read it. */
+static u32 map_xpad(const XPad *p, u8 *lx, u8 *ly, u8 *rx, u8 *ry)
+{
+    u32 b = 0;
+    WORD w = p->buttons;
+    if (w & 0x0001) b |= PSP_UP;
+    if (w & 0x0002) b |= PSP_DOWN;
+    if (w & 0x0004) b |= PSP_LEFT;
+    if (w & 0x0008) b |= PSP_RIGHT;
+    if (w & 0x0010) b |= PSP_START;
+    if (w & 0x0020) b |= PSP_SELECT;
+    if (w & 0x0100) b |= PSP_L;
+    if (w & 0x0200) b |= PSP_R;
+    if (p->lt > 60) b |= PSP_L;
+    if (p->rt > 60) b |= PSP_R;
+    if (w & 0x1000) b |= PSP_CROSS;
+    if (w & 0x2000) b |= PSP_CIRCLE;
+    if (w & 0x4000) b |= PSP_SQUARE;
+    if (w & 0x8000) b |= PSP_TRI;
+    u8 x = stick(p->lx, 0), y = stick(p->ly, 1);
+    if (x != 128 || y != 128) { *lx = x; *ly = y; }
+    *rx = stick(p->rx, 0); *ry = stick(p->ry, 1);
+    return b;
+}
+
+/* --xpad "a@28,start@45,lt@50,lup@55": a made-up Xbox controller for test runs, fed through map_xpad
+   like a real one. Names: a b x y start back lb rb lt rt up down left right lup ldown lleft lright;
+   each is held for a quarter second at its time. */
+static struct { double at; WORD btn; int lt, rt, lx, ly; } g_xs[64];
+static int g_nxs;
+static double g_xs_t0;
+
+void xpad_script_set(const char *spec)
+{
+    static const struct { const char *n; WORD b; int lt, rt, lx, ly; } names[] = {
+        {"a", 0x1000}, {"b", 0x2000}, {"x", 0x4000}, {"y", 0x8000}, {"start", 0x0010}, {"back", 0x0020},
+        {"lb", 0x0100}, {"rb", 0x0200}, {"lt", 0, 255}, {"rt", 0, 0, 255}, {"up", 0x0001}, {"down", 0x0002},
+        {"left", 0x0004}, {"right", 0x0008}, {"lup", 0, 0, 0, 0, 32767}, {"ldown", 0, 0, 0, 0, -32768},
+        {"lleft", 0, 0, 0, -32768}, {"lright", 0, 0, 0, 32767}};
+    char buf[1024];
+    snprintf(buf, sizeof buf, "%s", spec);
+    g_xs_t0 = now_s();
+    for (char *tok = strtok(buf, ","); tok && g_nxs < 64; tok = strtok(NULL, ",")) {
+        char *at = strchr(tok, '@');
+        if (!at) continue;
+        *at = 0;
+        for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+            if (!_stricmp(tok, names[i].n)) {
+                g_xs[g_nxs].at = atof(at + 1); g_xs[g_nxs].btn = names[i].b; g_xs[g_nxs].lt = names[i].lt;
+                g_xs[g_nxs].rt = names[i].rt; g_xs[g_nxs].lx = names[i].lx; g_xs[g_nxs].ly = names[i].ly; g_nxs++;
+            }
+    }
+    rt_log("controller script: %d presses", g_nxs);
+}
+
+static int xpad_script(XPad *p)
+{
+    if (!g_nxs) return 0;
+    double t = now_s() - g_xs_t0;
+    memset(p, 0, sizeof *p);
+    for (int i = 0; i < g_nxs; i++)
+        if (t >= g_xs[i].at && t < g_xs[i].at + 0.25) {
+            p->buttons |= g_xs[i].btn;
+            if (g_xs[i].lt) p->lt = (BYTE)g_xs[i].lt;
+            if (g_xs[i].rt) p->rt = (BYTE)g_xs[i].rt;
+            if (g_xs[i].lx) p->lx = (SHORT)g_xs[i].lx;
+            if (g_xs[i].ly) p->ly = (SHORT)g_xs[i].ly;
+        }
+    return 1;
 }
 
 void input_read(u32 *buttons, u8 *lx, u8 *ly, u8 *rx, u8 *ry)
@@ -308,28 +409,19 @@ void input_read(u32 *buttons, u8 *lx, u8 *ly, u8 *rx, u8 *ry)
         if (!m) m = LoadLibraryA("xinput9_1_0.dll");
         if (m) g_xinput = (XInputGetStateFn)GetProcAddress(m, "XInputGetState");
     }
+    { void pspad_read(u32 *, u8 *, u8 *, u8 *, u8 *); pspad_read(&b, lx, ly, rx, ry); }   /* DualSense / DualShock 4 */
+    XPad fake;
+    if (xpad_script(&fake)) { b |= map_xpad(&fake, lx, ly, rx, ry); *buttons = b; return; }
     if (g_xinput) {
+        /* XInputGetState is slow on an empty slot, so slots without a pad are tried once a second */
+        static DWORD missing_since[4];
+        DWORD now = GetTickCount();
         for (DWORD i = 0; i < 4; i++) {
+            if (missing_since[i] && now - missing_since[i] < 1000) continue;
             XState st;
-            if (g_xinput(i, &st) != 0) continue;
-            WORD w = st.pad.buttons;
-            if (w & 0x0001) b |= PSP_UP;
-            if (w & 0x0002) b |= PSP_DOWN;
-            if (w & 0x0004) b |= PSP_LEFT;
-            if (w & 0x0008) b |= PSP_RIGHT;
-            if (w & 0x0010) b |= PSP_START;
-            if (w & 0x0020) b |= PSP_SELECT;
-            if (w & 0x0100) b |= PSP_L;                    /* left shoulder */
-            if (w & 0x0200) b |= PSP_R;                    /* right shoulder */
-            if (st.pad.lt > 60) b |= PSP_L;
-            if (st.pad.rt > 60) b |= PSP_R;
-            if (w & 0x1000) b |= PSP_CROSS;                /* A */
-            if (w & 0x2000) b |= PSP_CIRCLE;               /* B */
-            if (w & 0x4000) b |= PSP_SQUARE;               /* X */
-            if (w & 0x8000) b |= PSP_TRI;                  /* Y */
-            u8 x = stick(st.pad.lx, 0), y = stick(st.pad.ly, 1);
-            if (x != 128 || y != 128) { *lx = x; *ly = y; }
-            *rx = stick(st.pad.rx, 0); *ry = stick(st.pad.ry, 1);
+            if (g_xinput(i, &st) != 0) { missing_since[i] = now ? now : 1; continue; }
+            missing_since[i] = 0;
+            b |= map_xpad(&st.pad, lx, ly, rx, ry);
             break;
         }
     }
@@ -340,14 +432,15 @@ void input_read(u32 *buttons, u8 *lx, u8 *ly, u8 *rx, u8 *ry)
 
 #define NCH 9
 #define RING (44100)
+#define ABUF 1024
+#define NBUF 8                      /* 8 x 1024 samples: about 190 ms of slack when a frame is slow */
 static s16 g_ring[NCH][RING * 2];
 static int g_rd[NCH], g_cnt[NCH];
 static CRITICAL_SECTION g_alock;
 static HWAVEOUT g_wave;
 static HANDLE g_aevent, g_athread;
 static volatile int g_audio_quit;
-#define ABUF 1024
-#define NBUF 8                      /* 8 x 1024 samples: about 190 ms of slack when a frame is slow */
+static int g_audio_busy[NBUF];
 
 void audio_submit(int ch, const s16 *st, int n, int lvol, int rvol)
 {
@@ -378,12 +471,17 @@ static DWORD WINAPI audio_thread(void *arg)
     for (int i = 0; i < NBUF; i++) {
         hdr[i].lpData = (LPSTR)bufs[i];
         hdr[i].dwBufferLength = ABUF * 4;
-        waveOutPrepareHeader(g_wave, &hdr[i], sizeof hdr[i]);
-        hdr[i].dwFlags |= WHDR_DONE;
+        MMRESULT r = waveOutPrepareHeader(g_wave, &hdr[i], sizeof hdr[i]);
+        if (r != MMSYSERR_NOERROR) {
+            rt_log("audio: waveOutPrepareHeader failed (%u)", (unsigned)r);
+            return 0;
+        }
     }
+    static int write_errors;
     while (!g_audio_quit) {
         for (int i = 0; i < NBUF; i++) {
-            if (!(hdr[i].dwFlags & WHDR_DONE)) continue;
+            if (g_audio_busy[i] && !(hdr[i].dwFlags & WHDR_DONE)) continue;
+            g_audio_busy[i] = 0;
             static int mix[ABUF * 2];
             memset(mix, 0, sizeof mix);
             EnterCriticalSection(&g_alock);
@@ -403,8 +501,9 @@ static DWORD WINAPI audio_thread(void *arg)
                 int v = mix[k] * vol / 100;
                 bufs[i][k] = (s16)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
             }
-            hdr[i].dwFlags &= ~WHDR_DONE;
-            waveOutWrite(g_wave, &hdr[i], sizeof hdr[i]);
+            MMRESULT r = waveOutWrite(g_wave, &hdr[i], sizeof hdr[i]);
+            if (r == MMSYSERR_NOERROR) g_audio_busy[i] = 1;
+            else if (write_errors++ < 5) rt_log("audio: waveOutWrite failed (%u)", (unsigned)r);
         }
         WaitForSingleObject(g_aevent, 20);
     }
@@ -427,6 +526,8 @@ void audio_init(void)
         return;
     }
     g_athread = CreateThread(NULL, 0, audio_thread, NULL, 0, NULL);
+    if (g_athread) rt_log("audio: Windows output opened at 44100 Hz, volume %d%%", g_set.volume);
+    else rt_log("audio: could not start the Windows output thread");
 }
 
 void rt_shutdown(void)
