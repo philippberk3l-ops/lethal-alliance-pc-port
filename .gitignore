@@ -26,3 +26,7 @@ PSP_GAME/
 *.o
 native_*.txt
 native_*.bin
+
+# texture dumps and packs come from the disc
+textures/
+textures_dump/

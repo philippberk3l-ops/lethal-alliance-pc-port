@@ -63,6 +63,7 @@ void kobj_free(u32 uid)
 
 static LARGE_INTEGER g_qpf, g_qp0;
 
+extern u64 g_vb_early;
 u64 g_perf_ge, g_perf_check, g_perf_present, g_perf_idle, g_perf_sas;
 u32 g_perf_flips;
 u64 g_perf_pixels, g_perf_prims;
@@ -84,13 +85,25 @@ static void perf_report(void)
       { extern u64 g_flush_why[64]; char b[256] = ""; int o = 0; for (int i = 0; i < 64; i++) if (g_flush_why[i]) { o += snprintf(b + o, sizeof b - o, " %d:%llu", i, (unsigned long long)g_flush_why[i]); g_flush_why[i] = 0; } rt_log("flush reasons:%s", b); }
       { extern u64 g_perf_tex_us, g_perf_vtx_us, g_tex_fast, g_tex_hash, g_tex_hashbytes, g_tex_decode, g_tex_decodepx; rt_log("GE prep: textures %.0f ms/s, vertices %.0f ms/s | tex/s: %.0f quick, %.0f hashed (%.1f MB), %.0f decoded (%.1f Mpx)", g_perf_tex_us / sec / 1000, g_perf_vtx_us / sec / 1000, g_tex_fast / sec, g_tex_hash / sec, g_tex_hashbytes / sec / 1e6, g_tex_decode / sec, g_tex_decodepx / sec / 1e6); g_perf_tex_us = g_perf_vtx_us = 0; g_tex_fast = g_tex_hash = g_tex_hashbytes = g_tex_decode = g_tex_decodepx = 0; } }
     { extern void gd_area_report(double); gd_area_report(sec); }
-    { extern u64 g_gd_snaps, g_gd_batches, g_gd_zout, g_gd_present_us; rt_log("draw: %.0f batches/s, %.0f target copies/s, %.0f vertices outside the depth range/s, window handover %.0f ms/s", g_gd_batches / sec, g_gd_snaps / sec, g_gd_zout / sec, g_gd_present_us / 1000.0 / sec); g_gd_snaps = g_gd_batches = g_gd_zout = g_gd_present_us = 0; }
+    { extern u64 g_gd_presents, g_gd_snaps, g_gd_batches, g_gd_zout, g_gd_present_us, g_gd_fastclears; rt_log("draw: %.0f fast clears/s, %.0f batches/s, %.0f target copies/s, %.0f vertices outside the depth range/s, window handover %.0f ms/s (%.0f pictures/s)", g_gd_fastclears / sec, g_gd_batches / sec, g_gd_snaps / sec, g_gd_zout / sec, g_gd_present_us / 1000.0 / sec, g_gd_presents / sec); g_gd_presents = 0; g_gd_snaps = g_gd_batches = g_gd_zout = g_gd_present_us = g_gd_fastclears = 0; }
+    { extern u64 g_perf_down_us, g_perf_downs, g_perf_newrt_us, g_perf_newrts, g_perf_submit_us, g_range_culled;
+      rt_log("GE time: submit %.0f ms/s, read back %.0f ms/s (%.0f/s), new targets %.0f ms/s (%.0f/s), %.0f triangles/s outside the PSP drawing range skipped", g_perf_submit_us / 1000.0 / sec, g_perf_down_us / 1000.0 / sec, g_perf_downs / sec, g_perf_newrt_us / 1000.0 / sec, g_perf_newrts / sec, g_range_culled / sec);
+      g_perf_down_us = g_perf_downs = g_perf_newrt_us = g_perf_newrts = g_perf_submit_us = g_range_culled = 0; }
     { extern u64 g_snd_blocks; extern int g_snd_peak; rt_log("sound: %.0f blocks/s, loudest %d", g_snd_blocks / sec, g_snd_peak); g_snd_blocks = 0; g_snd_peak = 0; }
-    rt_log("perf: %.0f vblank/s, %.0f game frames/s | per second: GE %.0f ms (VRAM checks %.0f), present %.0f ms, sas %.0f ms, idle %.0f ms, game code+rest %.0f ms",
-           (vblanks - vb0) / sec, g_perf_flips / sec, g_perf_ge / sec / 1000, g_perf_check / sec / 1000,
+    rt_log("perf: %.0f vblank/s (%.0f caught up), %.0f game frames/s | per second: GE %.0f ms (VRAM checks %.0f), present %.0f ms, sas %.0f ms, idle %.0f ms, game code+rest %.0f ms",
+           (vblanks - vb0) / sec, g_vb_early / sec, g_perf_flips / sec, g_perf_ge / sec / 1000, g_perf_check / sec / 1000,
            g_perf_present / sec / 1000, g_perf_sas / sec / 1000, g_perf_idle / sec / 1000, other / sec / 1000);
+    {   /* processor time of all threads: unlike frames per second it hardly depends on what else the PC does */
+        static u64 cpu0; FILETIME ft[4];
+        if (GetProcessTimes(GetCurrentProcess(), &ft[0], &ft[1], &ft[2], &ft[3])) {
+            u64 cpu = (((u64)ft[2].dwHighDateTime << 32 | ft[2].dwLowDateTime) + ((u64)ft[3].dwHighDateTime << 32 | ft[3].dwLowDateTime)) / 10;
+            rt_log("processor: %.1f ms a frame", g_perf_flips ? (cpu - cpu0) / 1000.0 / (double)g_perf_flips : 0.0);
+            cpu0 = cpu;
+        }
+    }
     t0 = now; vb0 = vblanks;
-    g_perf_ge = g_perf_check = g_perf_present = g_perf_idle = g_perf_sas = 0; g_perf_flips = 0;
+    { void idle_why_report(void); idle_why_report(); }
+    g_perf_ge = g_perf_check = g_perf_present = g_perf_idle = g_perf_sas = 0; g_perf_flips = 0; g_vb_early = 0;
 }
 
 u64 now_us(void)
@@ -292,6 +305,14 @@ void thread_exit(Thread *t, u32 status, int del)
 
 u32 thread_wait(int type, u32 id, u64 timeout_us, int cb)
 {
+    {   /* NATIVE_WAIT_TRACE=SECONDS: every wait of the main thread for a while (finding lost time) */
+        static double at = -1; static int left = 90; static u64 last;
+        if (at < 0) { const char *e = getenv("NATIVE_WAIT_TRACE"); at = e ? atof(e) : 0; }
+        if (at > 0 && left > 0 && now_us() > (u64)(at * 1e6) && !strcmp(g_cur->name, "user_main")) {
+            u64 n = now_us(); left--;
+            rt_log("wait: +%.1f ms, type %d, timeout %.1f ms, called from %08X, vblanks %u", (n - last) / 1000.0, type, timeout_us / 1000.0, g_cur->cpu.r[31], g_vcount); last = n;
+        }
+    }
     Thread *t = g_cur;
     u64 deadline = timeout_us ? now_us() + timeout_us : 0;
     for (;;) {
@@ -393,16 +414,45 @@ int run_callbacks(void)
 
 /* ------------------------------------------------------------------ vblank and timed events */
 
+static int g_vb_missed;      /* refreshes that passed while nobody waited for one (see vblank_wait) */
+
 static void on_vblank(void)
 {
     g_vcount++;
+    int waited = 0;
     for (int i = 0; i < g_nthreads; i++) {
         Thread *t = g_threads[i];
-        if (t && t->status == T_WAIT && t->wait_type == W_VBLANK)
+        if (t && t->status == T_WAIT && t->wait_type == W_VBLANK) {
             thread_wake(t, 0);
+            waited = 1;
+        }
     }
+    if (waited) g_vb_missed = 0; else if (g_vb_missed < 2) g_vb_missed++;
     display_vblank();
     perf_report();
+}
+
+/* a thread that would get to run if t waits */
+static int others_ready(const Thread *t)
+{
+    for (int i = 0; i < g_nthreads; i++) {
+        const Thread *o = g_threads[i];
+        if (o && o != t && o->status == T_READY && !o->suspended && o->prio >= t->prio) return 1;
+    }
+    return 0;
+}
+
+/* A read from the disc takes time on a PSP, and the threads below the reading one run meanwhile. Games
+   count on it: this one starts its movie reading thread and only then sets the number of bytes read to 0.
+   With reads that take no time, the first read came before that 0, the count never reached the movie's
+   size, and the screen stayed black after the last picture. The wait ends only after another thread has
+   run, however late the PC is; when no thread is ready there is no wait, so loading stays fast. */
+void thread_let_others(u32 us)
+{
+    if (!g_cur || !others_ready(g_cur)) return;
+    g_cur->behind = 1;
+    thread_wait(W_DELAY, 0, us, 0);
+    if (g_cur->behind) g_cur->behind = 0;
 }
 
 static u64 time_events(void)
@@ -417,6 +467,7 @@ static u64 time_events(void)
     for (int i = 0; i < g_nthreads; i++) {
         Thread *t = g_threads[i];
         if (!t || t->status != T_WAIT || !t->wake_at) continue;
+        if (t->behind) { if (others_ready(t)) continue; t->behind = 0; }
         if (now >= t->wake_at) {
             u32 r = t->wait_type == W_DELAY ? 0 : ERR_WAIT_TIMEOUT;
             t->wake_at = 0;
@@ -441,8 +492,24 @@ void kernel_tick(void)
     reschedule();
 }
 
+/* Catch-up: the game waits for two refreshes (vblanks) a frame, one in the pad read and one after
+   showing its picture, which holds it at 30 frames a second. A refresh that already passed while the
+   game was still busy counts for the next wait: waiting for yet another one only loses time (about
+   20 ms a frame). A frame ready within two refreshes waits as before, so 30 stays the limit, and the
+   refreshes themselves always come at the PSP's 60 a second. */
+u64 g_vb_early;
+
 void vblank_wait(int cb)
 {
+    static int off = -1; if (off < 0) off = getenv("NATIVE_NO_CATCHUP") != NULL;
+    if (!off && g_vb_missed > 0) {
+        g_vb_missed--;
+        g_vb_early++;
+        display_vblank();                               /* a new picture is shown now, not at the next tick */
+        if (cb) run_callbacks();
+        reschedule();
+        return;
+    }
     thread_wait(W_VBLANK, 0, 0, cb);
 }
 
@@ -450,12 +517,63 @@ void vblank_wait(int cb)
 
 void kernel_quit(void) { rt_log("kernel: quit requested"); g_quit = 1; if (g_cur) to_scheduler(); }
 
+/* Sleeping until the next event (a vblank, a thread's timeout, sound). Sleep() wakes on Windows' timer
+   tick, which is 15.6 ms unless the 1 ms request is honoured, and Windows 11 ignores that request for
+   windows it thinks are in the background: 80% of the idle time was sleeping past the event, so the
+   game missed vblanks it was ready for. A high-resolution waitable timer wakes on time either way. */
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+static void idle_sleep(u64 us)
+{
+    static HANDLE timer; static int tried;
+    if (!tried) {
+        tried = 1;
+        if (!getenv("NATIVE_PLAIN_SLEEP"))
+            timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        rt_log("idle: %s", timer ? "high-resolution timer" : "Sleep()");
+    }
+    if (us < 200) { SwitchToThread(); return; }
+    if (timer) {
+        LARGE_INTEGER due; due.QuadPart = -(LONGLONG)((us - 100) * 10);    /* relative, in 100 ns; wake a little early */
+        if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) { WaitForSingleObject(timer, 20); return; }
+    }
+    Sleep((DWORD)(us / 1000));
+}
+
+/* NATIVE_IDLE_WHY: while nothing can run, what the threads are waiting for (each second, in native_log.txt) */
+static int g_idle_why_on = -1;
+static struct { const Thread *t; int type; u64 us; } g_iw[32];
+static u64 g_iw_over;
+static void idle_why_add(u64 slept, u64 wanted)
+{
+    if (slept > wanted) g_iw_over += slept - wanted;
+    for (int i = 0; i < g_nthreads; i++) {
+        Thread *t = g_threads[i];
+        if (!t || t->status != T_WAIT) continue;
+        for (int j = 0; j < 32; j++)
+            if ((g_iw[j].t == t && g_iw[j].type == t->wait_type) || !g_iw[j].t) { g_iw[j].t = t; g_iw[j].type = t->wait_type; g_iw[j].us += slept; break; }
+    }
+}
+void idle_why_report(void)
+{
+    if (g_idle_why_on <= 0) return;
+    rt_log("idle: slept past the next event %llu ms", (unsigned long long)(g_iw_over / 1000));
+    for (int j = 0; j < 32 && g_iw[j].t; j++)
+        if (g_iw[j].us > 20000) rt_log("   idle %4llu ms: thread %-24s prio %2X waits %d on %X", (unsigned long long)(g_iw[j].us / 1000),
+                                       g_iw[j].t->name, g_iw[j].t->prio, g_iw[j].type, g_iw[j].t->wait_id);
+    memset(g_iw, 0, sizeof g_iw); g_iw_over = 0;
+}
+
 void kernel_run(void)
 {
+    if (g_idle_why_on < 0) g_idle_why_on = getenv("NATIVE_IDLE_WHY") != NULL;
     while (!g_quit) {
         u64 next = time_events();
         Thread *t = pick_ready();
         if (t) {
+            for (int i = 0; i < g_nthreads; i++)
+                if (g_threads[i] && g_threads[i]->behind && g_threads[i] != t && t->prio >= g_threads[i]->prio) g_threads[i]->behind = 0;
             g_cur = t;
             t->status = T_RUNNING;
             SwitchToFiber(t->fiber);
@@ -470,11 +588,13 @@ void kernel_run(void)
         if (video_closed()) break;
         u64 now = now_us();
         if (next > now) {
-            u64 ms = (next - now) / 1000;
-            if (ms > 10) ms = 10;
+            u64 us = next - now;
+            if (us > 10000) us = 10000;
             u64 s0 = now_us();
-            Sleep((DWORD)ms);
-            g_perf_idle += now_us() - s0;
+            idle_sleep(us);
+            u64 slept = now_us() - s0;
+            g_perf_idle += slept;
+            if (g_idle_why_on) idle_why_add(slept, next - now);
         }
     }
 }

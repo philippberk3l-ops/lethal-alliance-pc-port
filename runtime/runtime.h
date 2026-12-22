@@ -33,6 +33,8 @@ typedef struct CPU {
 extern u8 *MEM;
 #define ADDR_MASK 0x1FFFFFFFu
 #define PTR(a)    (MEM + ((u32)(a) & ADDR_MASK))
+/* video memory is mirrored four times; the GE compares addresses, so it uses one of them */
+static inline u32 guest_addr(u32 a) { a &= ADDR_MASK; return (a & 0x1F800000u) == 0x04000000u ? 0x04000000u | (a & 0x001FFFFFu) : a; }
 #define LB(a)     (*(s8  *)PTR(a))
 #define LBU(a)    (*(u8  *)PTR(a))
 #define LH(a)     (*(s16 *)PTR(a))

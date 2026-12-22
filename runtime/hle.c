@@ -12,7 +12,7 @@ typedef u32 (*HleFn)(CPU *c);
 
 u32 g_module_uid;
 char g_set_args[256];
-Settings g_set = { 2, 0, 1, 0, 1, 80, 0, 1 };
+Settings g_set = { 2, 0, 1, 0, 1, 80, 0, 1, 1 };
 static int g_language = 1, g_confirm_cross = 1;
 
 /* The options the disc's loader starts the game with: the start map, read from the disc
@@ -107,6 +107,7 @@ void settings_load(void)
                   "scale=2\n"
                   "# widescreen: 1 = fill a 16:9 screen\nwidescreen=0\n"
                   "# smooth: 1 = smooth (filtered) textures\nsmooth=1\n"
+                  "# hd: 1 = use the HD textures in the textures folder, if there is one\nhd=1\n"
                   "fullscreen=0\nvsync=1\nvolume=80\n"
                   "# language: 1 English, 2 French, 3 Spanish, 4 German, 5 Italian\nlanguage=1\n"
                   "# confirm_cross: 1 = Cross confirms, Circle cancels\nconfirm_cross=1\n"
@@ -126,6 +127,7 @@ void settings_load(void)
         if (!strcmp(line, "scale")) g_set.scale = n < 1 ? 1 : n > 4 ? 4 : n;
         else if (!strcmp(line, "widescreen")) g_set.widescreen = n;
         else if (!strcmp(line, "smooth")) g_set.smooth = n;
+        else if (!strcmp(line, "hd")) g_set.hd = n;
         else if (!strcmp(line, "fullscreen")) g_set.fullscreen = n;
         else if (!strcmp(line, "vsync")) g_set.vsync = n;
         else if (!strcmp(line, "volume")) g_set.volume = n;
@@ -135,6 +137,7 @@ void settings_load(void)
         else if (!strcmp(line, "log_hle")) g_set.log_hle = n;
     }
     fclose(f);
+    if (getenv("NATIVE_SCALE")) { int n = atoi(getenv("NATIVE_SCALE")); g_set.scale = n < 1 ? 1 : n > 4 ? 4 : n; }   /* test runs */
 }
 
 /* ------------------------------------------------------------------ display */
@@ -146,6 +149,7 @@ u32 disp_SetMode(CPU *c) { return 0; }
 u32 disp_SetFrameBuf(CPU *c)
 {
     g_perf_flips++;
+    { extern void ge_flip_flush(void); ge_flip_flush(); }
     { extern int ge_dumping(void); if (ge_dumping()) rt_log("flip -> %08X stride %d format %d sync %d", A(0), A(1), A(2), A(3)); }
     if (A(0)) { g_fb_addr = A(0); g_fb_stride = A(1); g_fb_fmt = A(2); }
     if (A(0)) { int i; for (i = 0; i < 4 && g_shown[i] && g_shown[i] != (0x04000000u | (A(0) & 0x1FFFFF)); i++); if (i < 4) g_shown[i] = 0x04000000u | (A(0) & 0x1FFFFF); }

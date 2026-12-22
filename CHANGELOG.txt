@@ -1,5 +1,19 @@
 Lethal Alliance PC - changes
 
+0.4.6
+- No more endless black screen after some movies (Mustafar's last section and the first two on
+  Tatooine among them): the game starts reading a movie and only then sets its count of read
+  bytes to 0. Reads from the disc took no time here, so the first bytes were counted too early
+  and the movie never counted as finished. A read now lets the other threads run, as on a PSP.
+- HD textures: pictures in a folder named "textures" next to the game replace the game's own.
+  The start menu (HD pack) or hd=0 in native_settings.txt turns them off. No pack is included,
+  because it is made from the game's pictures; tools/upscale_textures.py in the source makes one.
+  They need about a fifth more processor time.
+- Faster drawing: small shaders for each way of drawing, a late frame no longer waits for one
+  more refresh, and an unchanged picture is not shown again.
+- Glow effects: colour channels are looked up exactly, against vertical stripes.
+- PlayStation pads (DualSense, DualShock 4) are read directly. Not tested with this game yet.
+
 0.4.5
 - No more coloured speckles under characters' feet: drawing without the stencil test wrote
   into the framebuffer's alpha, where the PSP keeps its stencil, and the game's glow effect

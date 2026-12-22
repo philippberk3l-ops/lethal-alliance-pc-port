@@ -1,7 +1,7 @@
-/* ge_d3d.inc: the GE drawn with Direct3D 11 on WARP, Microsoft's software rasterizer.
+/* ge_d3d.inc: the GE drawn with Direct3D 11 WARP, on the processor (never the graphics card).
 
-   Included into ge.c (it uses the Raster state and Target records directly). WARP compiles
-   shaders to processor code and draws on all cores; it never touches the graphics card.
+   Included into ge.c (it uses the Raster state and Target records directly). It compiles
+   shaders once, and uses WARP only.
 
    Each render target lives in a Direct3D texture with its own depth/stencil buffer. The
    copy in Target.color is only refreshed when someone needs the pixels (VRAM write-back,
@@ -28,7 +28,8 @@ typedef struct {
     int m1[4];      /* fog_on, atest_on, afunc, clear */
     int m2[4];      /* aref, amask, stencil value into alpha (on, value) */
     float tenv[4], fogc[4], uvxf[4];
-    int m3[4];      /* palette lookup: on, shift, mask, start | target format << 8 */
+    int m3[4];      /* palette lookup: on (2: one byte of a 32-bit pixel), shift, mask, start | target format << 8 */
+    float ex[4];    /* texture width in texels */
 } GdConst;
 
 static DWORD g_gd_thread;
@@ -45,20 +46,26 @@ static ID3D11RenderTargetView *g_back_rtv;
 static int g_swap_w, g_swap_h;
 static UINT g_vb_pos;
 static u64 g_gd_draws;   /* counts batches drawn: a new picture since the last present? */
-u64 g_gd_snaps, g_gd_batches, g_gd_zout, g_gd_present_us;
+u64 g_gd_presents, g_gd_snaps, g_gd_batches, g_gd_zout, g_gd_present_us;
 static u64 gd_now_us(void) { LARGE_INTEGER f, c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c); return (u64)(c.QuadPart * 1000000.0 / f.QuadPart); }   /* for the speed log */
 #define GD_VB_BYTES (8u << 20)
 
 static const char *g_gd_hlsl =
-"cbuffer C : register(b0) { int4 m0; int4 m1; int4 m2; float4 tenv; float4 fogc; float4 uvxf; int4 m3; };\n"
+"cbuffer C : register(b0) { int4 m0; int4 m1; int4 m2; float4 tenv; float4 fogc; float4 uvxf; int4 m3; float4 ex; };\n"
+/* Each mode is a number in a specialised shader (gd_pixel_shader), or read from the constants in the general one. */
+"#ifndef SPECIAL\n"
+"#define TEX_ON m0.x\n#define TFUNC m0.y\n#define TALPHA m0.z\n#define TDOUBLE m0.w\n#define FOG_ON m1.x\n#define ATEST m1.y\n"
+"#define AFUNC m1.z\n#define CLEARING m1.w\n#define DEPAL m3.x\n#define VRAMDATA (fogc.w > 0)\n#define STALPHA m2.z\n#define TWO_OUTPUTS 1\n"
+"#endif\n"
 "Texture2D tx : register(t0); SamplerState sm : register(s0); Texture2D pal : register(t1);\n"
 /* a render target read as palette indices: rebuild the PSP pixel value, then look it up */
-"float4 depal(float4 t) {\n"
+"float4 depal(float4 t, float u) {\n"
 "  int f = m3.w >> 8; uint v;\n"
 "  if (f == 3) { uint4 q = (uint4)round(t * 255); v = q.r | q.g << 8 | q.b << 16 | q.a << 24; }\n"
 "  else if (f == 0) { uint3 q = (uint3)round(t.rgb * float3(31, 63, 31)); v = q.r | q.g << 5 | q.b << 11; }\n"
 "  else if (f == 1) { uint4 q = (uint4)round(t * float4(31, 31, 31, 1)); v = q.r | q.g << 5 | q.b << 10 | q.a << 15; }\n"
 "  else { uint4 q = (uint4)round(t * 15); v = q.r | q.g << 4 | q.b << 8 | q.a << 12; }\n"
+"  if (m3.x == 2) v = (v >> (((uint)floor(u * ex.x) & 3) * 8)) & 255;\n"
 "  uint i = (((v >> (uint)m3.y) & (uint)m3.z) | ((uint)(m3.w & 31) << 4)) & 511;\n"
 "  return pal.Load(int3(i, 0, 0)); }\n"
 "struct VI { float4 p : POSITION; float4 c : COLOR; float3 t : TEXCOORD0; };\n"
@@ -70,27 +77,33 @@ static const char *g_gd_hlsl =
 /* two outputs (dual-source blending): o.c0 is stored, its alpha the stencil value when the
    draw writes the stencil (the PSP keeps the stencil in the picture's alpha); blending
    uses the draw's own alpha from o.c1 */
-"struct PO { float4 c0 : SV_Target0; float4 c1 : SV_Target1; };\n"
+"struct PO { float4 c0 : SV_Target0;\n"
+"#if TWO_OUTPUTS\n#define C1(v) o.c1 = v;\n  float4 c1 : SV_Target1;\n#else\n#define C1(v)\n#endif\n};\n"
 "PO ps(VO i) {\n"
 "  PO o; float4 c = saturate(i.c);\n"
-"  if (m1.w) { o.c0 = c; o.c1 = c; return o; }\n"
-"  if (m0.x) {\n"
-"    float4 t = tx.Sample(sm, i.t.xy * uvxf.xy + uvxf.zw);\n"
-"    if (m3.x) t = depal(t);\n"
-"    float3 o;\n"
-"    if (m0.y == 0) o = c.rgb * t.rgb;\n"
-"    else if (m0.y == 1) o = m0.z ? lerp(c.rgb, t.rgb, t.a) : t.rgb;\n"
-"    else if (m0.y == 2) o = c.rgb * (1 - t.rgb) + tenv.rgb * t.rgb;\n"
-"    else if (m0.y == 3) o = t.rgb;\n"
-"    else o = c.rgb + t.rgb;\n"
-"    if (m0.w) o *= 2;\n"
-"    c.rgb = saturate(o);\n"
-"    if (m0.z) { if (m0.y == 0 || m0.y == 2 || m0.y == 4) c.a *= t.a; else if (m0.y == 3) c.a = t.a; }\n"
+"  if (CLEARING) { o.c0 = c; C1(c) return o; }\n"
+"  if (TEX_ON) {\n"
+/* video memory read as data (fogc.w: the picture's scale): every pixel of a PSP pixel's block
+   reads the texel the PSP read at its centre. Read in between, a pass that steps 4 bytes per
+   pixel to pick one colour channel hits two others in turn: vertical stripes. */
+"    float2 uv = i.t.xy;\n"
+"    if (VRAMDATA) { float2 d = (floor(i.p.xy / fogc.w) + 0.5) * fogc.w - i.p.xy; uv += ddx(i.t.xy) * d.x + ddy(i.t.xy) * d.y + tenv.w; }\n"
+"    float4 t = tx.Sample(sm, uv * uvxf.xy + uvxf.zw);\n"
+"    if (DEPAL) t = depal(t, uv.x);\n"
+"    float3 x;\n"
+"    if (TFUNC == 0) x = c.rgb * t.rgb;\n"
+"    else if (TFUNC == 1) x = TALPHA ? lerp(c.rgb, t.rgb, t.a) : t.rgb;\n"
+"    else if (TFUNC == 2) x = c.rgb * (1 - t.rgb) + tenv.rgb * t.rgb;\n"
+"    else if (TFUNC == 3) x = t.rgb;\n"
+"    else x = c.rgb + t.rgb;\n"
+"    if (TDOUBLE) x *= 2;\n"
+"    c.rgb = saturate(x);\n"
+"    if (TALPHA) { if (TFUNC == 0 || TFUNC == 2 || TFUNC == 4) c.a *= t.a; else if (TFUNC == 3) c.a = t.a; }\n"
 "  }\n"
-"  if (m1.x) { float f = saturate(i.t.z); c.rgb = c.rgb * f + fogc.rgb * (1 - f); }\n"
-"  if (m1.y) { int a = (int)(c.a * 255 + 0.5) & m2.y; if (!cmp(m1.z, a, m2.x & m2.y)) discard; }\n"
-"  o.c0 = c; o.c1 = c;\n"
-"  if (m2.z) o.c0.a = m2.w / 255.0;\n"
+"  if (FOG_ON) { float f = saturate(i.t.z); c.rgb = c.rgb * f + fogc.rgb * (1 - f); }\n"
+"  if (ATEST) { int a = (int)(c.a * 255 + 0.5) & m2.y; if (!cmp(AFUNC, a, m2.x & m2.y)) discard; }\n"
+"  o.c0 = c; C1(c)\n"
+"  if (STALPHA) o.c0.a = m2.w / 255.0;\n"
 "  return o;\n"
 "}\n"
 /* the final picture onto the window */
@@ -100,22 +113,64 @@ static const char *g_gd_hlsl =
 "  o.p = float4(rect.x + q.x * rect.z, rect.y - q.y * rect.w, 0, 1); o.t = q * uvr.xy; return o; }\n"
 "float4 ps_blit(BO i) : SV_Target { return float4(tx.Sample(sm, i.t).rgb, 1); }\n";
 
-static void *gd_compile(const char *entry, const char *model)
+static void *gd_compile_with(const char *entry, const char *model, const D3D_SHADER_MACRO *mac)
 {
     ID3DBlob *b = NULL, *err = NULL;
-    if (FAILED(D3DCompile(g_gd_hlsl, strlen(g_gd_hlsl), "ge", NULL, NULL, entry, model, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &b, &err))) {
+    if (FAILED(D3DCompile(g_gd_hlsl, strlen(g_gd_hlsl), "ge", mac, NULL, entry, model, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &b, &err))) {
         rt_log("GE (Direct3D): shader %s did not compile: %s", entry, err ? (char *)ID3D10Blob_GetBufferPointer(err) : "?");
         return NULL;
     }
     return b;
 }
+static void *gd_compile(const char *entry, const char *model) { return gd_compile_with(entry, model, NULL); }
+
+/* One small pixel shader per way of drawing, made the first time it is needed. The general shader
+   contains "discard", so WARP can't test depth before shading, and it shades every hidden pixel;
+   it also decides everything again for each pixel. NATIVE_ONE_SHADER=1 draws with that one only. */
+static ID3D11PixelShader *gd_pixel_shader(const GdConst *k)
+{
+    static int one = -1; if (one < 0) one = getenv("NATIVE_ONE_SHADER") != NULL;
+    static struct { u32 key; ID3D11PixelShader *ps; } made[256];
+    static int nmade;
+    if (one) return g_ps;
+    int clear = k->m1[3] != 0, tex = !clear && k->m0[0], atest = !clear && k->m1[1];
+    if (atest && (k->m1[2] == 1 || (k->m1[2] == 7 && (k->m2[0] & k->m2[1]) == 0))) atest = 0;   /* always passes */
+    int v[11] = {tex, tex ? k->m0[1] > 4 ? 4 : k->m0[1] : 0, tex && k->m0[2], tex && k->m0[3], !clear && k->m1[0], atest,
+                 atest ? k->m1[2] : 0, clear, tex ? k->m3[0] : 0, tex && k->fogc[3] > 0, !clear && k->m2[2]};
+    u32 key = 1;
+    for (int i = 0; i < 11; i++) key = key * (i == 1 ? 5 : i == 6 ? 8 : i == 8 ? 3 : 2) + (u32)v[i];
+    for (int i = 0; i < nmade; i++)
+        if (made[i].key == key) {
+            if (i) { ID3D11PixelShader *p = made[i].ps; made[i] = made[i - 1]; made[i - 1].key = key; made[i - 1].ps = p; return p; }
+            return made[i].ps;
+        }
+    if (nmade == 256) return g_ps;
+    static const char *names[11] = {"TEX_ON", "TFUNC", "TALPHA", "TDOUBLE", "FOG_ON", "ATEST", "AFUNC", "CLEARING", "DEPAL", "VRAMDATA", "STALPHA"};
+    static const char *num[8] = {"0", "1", "2", "3", "4", "5", "6", "7"};
+    D3D_SHADER_MACRO mac[14] = {{"SPECIAL", "1"}};
+    for (int i = 0; i < 11; i++) { mac[i + 1].Name = names[i]; mac[i + 1].Definition = num[v[i] & 7]; }
+    mac[12].Name = "TWO_OUTPUTS"; mac[12].Definition = num[v[10]];
+    u64 t0 = gd_now_us();
+    ID3DBlob *b = gd_compile_with("ps", "ps_4_0", mac);
+    ID3D11PixelShader *p = NULL;
+    if (b) { ID3D11Device_CreatePixelShader(g_dev, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &p); ID3D10Blob_Release(b); }
+    if (!p) p = g_ps;
+    made[nmade].key = key; made[nmade++].ps = p;
+    rt_log("GE: pixel shader %d made in %.1f ms (texture %d mode %d alpha %d double %d, fog %d, alpha test %d/%d, clear %d, palette %d, data %d, stencil %d)", nmade,
+           (gd_now_us() - t0) / 1000.0, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10]);
+    return p;
+}
 
 static int gd_init(void)
 {
+    /* WARP only, on the processor: this PC bluescreens when its NVIDIA graphics card is
+       under load, so the port never creates a hardware device. */
     D3D_FEATURE_LEVEL fl;
-    if (FAILED(D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0,
-                                 D3D11_SDK_VERSION, &g_dev, &fl, &g_ctx))) {
-        rt_log("GE: Direct3D WARP is not available; drawing with the older renderer");
+    HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0,
+                                   D3D11_SDK_VERSION, &g_dev, &fl, &g_ctx);
+    int warp = 1;
+    if (FAILED(hr)) {
+        rt_log("GE: Direct3D 11 is not available; drawing with the older renderer");
         return 0;
     }
     ID3DBlob *vs = gd_compile("vs", "vs_4_0"), *ps = gd_compile("ps", "ps_4_0");
@@ -141,7 +196,8 @@ static int gd_init(void)
     ID3D11Device_CreateRasterizerState(g_dev, &rd, &g_rs);
     for (int i = 0; i < 8; i++) {
         D3D11_SAMPLER_DESC s = {0};
-        s.Filter = (i & 1) ? D3D11_FILTER_MIN_MAG_MIP_LINEAR : D3D11_FILTER_MIN_MAG_MIP_POINT;
+        /* the nearest size of an enlarged texture, not a blend of two: a blend costs WARP twice the reading */
+        s.Filter = !(i & 1) ? D3D11_FILTER_MIN_MAG_MIP_POINT : getenv("NATIVE_TRILINEAR") ? D3D11_FILTER_MIN_MAG_MIP_LINEAR : D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
         s.AddressU = (i & 2) ? D3D11_TEXTURE_ADDRESS_CLAMP : D3D11_TEXTURE_ADDRESS_WRAP;
         s.AddressV = (i & 4) ? D3D11_TEXTURE_ADDRESS_CLAMP : D3D11_TEXTURE_ADDRESS_WRAP;
         s.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -149,7 +205,8 @@ static int gd_init(void)
         ID3D11Device_CreateSamplerState(g_dev, &s, &g_samp[i]);
     }
     g_gd_thread = GetCurrentThreadId();
-    rt_log("GE: drawing with Direct3D 11 WARP (on the processor, all cores)");
+    { void prof_start(void); prof_start(); }
+    rt_log("GE: drawing with Direct3D 11 %s", warp ? "WARP (software)" : "hardware acceleration");
     return 1;
 }
 
@@ -213,6 +270,39 @@ static GdTex *gd_tex_new(int w, int h, const u32 *px)
     D3D11_SUBRESOURCE_DATA sd = {px, (UINT)w * 4, 0};
     ID3D11Device_CreateTexture2D(g_dev, &d, &sd, &t->tex);
     ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)t->tex, NULL, &t->srv);
+    return t;
+}
+
+/* An enlarged texture, with smaller copies for the distance down to the size the game made: one big
+   picture alone would shimmer far away and be slow to read. Not smaller than that, because pictures
+   that share one texture would run into each other. Colours are weighted by alpha. */
+static GdTex *gd_tex_new_hd(int w, int h, const u32 *px, int gamew, int gameh)
+{
+    D3D11_SUBRESOURCE_DATA sd[8]; u32 *own[8] = {0};
+    int n = 1, lw = w, lh = h;
+    sd[0].pSysMem = px; sd[0].SysMemPitch = (UINT)w * 4; sd[0].SysMemSlicePitch = 0;
+    const u32 *from = px;
+    while (n < 8 && lw / 2 >= gamew && lh / 2 >= gameh && !(lw & 1) && !(lh & 1)) {
+        int nw = lw / 2, nh = lh / 2;
+        u32 *to = malloc((size_t)nw * nh * 4);
+        if (!to) break;
+        for (int y = 0; y < nh; y++) for (int x = 0; x < nw; x++) {
+            const u32 *q = from + (size_t)y * 2 * lw + x * 2;
+            u32 p[4] = {q[0], q[1], q[lw], q[lw + 1]}, a = 0, c[3] = {0, 0, 0}, r = 0;
+            for (int i = 0; i < 4; i++) a += p[i] >> 24;
+            for (int i = 0; i < 4; i++) { u32 k = a ? p[i] >> 24 : 1; for (int j = 0; j < 3; j++) c[j] += ((p[i] >> (j * 8)) & 255) * k; }
+            u32 d = a ? a : 4;
+            for (int j = 0; j < 3; j++) r |= ((c[j] + d / 2) / d) << (j * 8);
+            to[(size_t)y * nw + x] = r | ((a + 2) / 4) << 24;
+        }
+        sd[n].pSysMem = to; sd[n].SysMemPitch = (UINT)nw * 4; sd[n].SysMemSlicePitch = 0;
+        own[n++] = to; from = to; lw = nw; lh = nh;
+    }
+    GdTex *t = calloc(1, sizeof *t);
+    D3D11_TEXTURE2D_DESC d = {(UINT)w, (UINT)h, (UINT)n, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    if (SUCCEEDED(ID3D11Device_CreateTexture2D(g_dev, &d, sd, &t->tex)))
+        ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)t->tex, NULL, &t->srv);
+    for (int i = 1; i < n; i++) free(own[i]);
     return t;
 }
 
@@ -302,13 +392,14 @@ static void gd_vertex(GdVert *o, const Vtx *v, const Raster *Q, int through, con
     o->z = z * w;
     o->w = w;
     o->r = colsrc->r; o->g = colsrc->g; o->b = colsrc->b; o->a = colsrc->a;
-    o->u = through && Q->tex_w ? v->u / Q->tex_w : v->u;
-    o->v = through && Q->tex_h ? v->v / Q->tex_h : v->v;
+    o->u = through && Q->uv_w ? v->u / Q->uv_w : v->u;
+    o->v = through && Q->uv_h ? v->v / Q->uv_h : v->v;
     o->fog = v->fog;
     o->pad = 0;
 }
 
 static void gd_submit(void);
+static void gd_detail_add(const Raster *Q, u64 px, u64 tris);
 /* pixels drawn per render target (PSP pixels; times scale^2 on screen), for the speed log */
 static struct { u32 addr; double px; } g_area[8];
 static void gd_count_area(const Target *t, float a)
@@ -324,8 +415,46 @@ void gd_area_report(double sec)
     if (n) rt_log("drawn:%s", b);
 }
 
+/* A clear that fills the whole picture with one colour: Direct3D's own clear commands are a plain
+   memory fill in WARP, where drawing the same rectangles shades every pixel (3 full-screen clears a
+   frame were about a quarter of all the pixel work at scale 4). Anything partial goes the normal way. */
+u64 g_gd_fastclears;
+static int gd_fast_clear(const Raster *Q, GdTarget *g, int n)
+{
+    static int off = -1; if (off < 0) off = getenv("NATIVE_NO_FAST_CLEAR") != NULL;
+    int rgb = Q->clear_bits & 1, a = (Q->clear_bits >> 1) & 1, z = (Q->clear_bits >> 2) & 1;
+    if (off || rgb != a || Q->rgbmask || (Q->amaskw >> 24)) return 0;      /* colour and alpha together, unmasked */
+    if (Q->sx0 > 0 || Q->sy0 > 0 || Q->sx1 + 1 < g->W || Q->sy1 + 1 < g->H) return 0;   /* scissor: whole picture */
+    const GdVert *v = g_gb;
+    float x0 = 9, x1 = -9, y0 = 9, y1 = -9, area = 0;
+    for (int i = 0; i < n; i++) {
+        if (v[i].r != v[0].r || v[i].g != v[0].g || v[i].b != v[0].b || v[i].a != v[0].a || v[i].z != v[0].z || v[i].w != 1) return 0;
+        if (v[i].x < x0) x0 = v[i].x; if (v[i].x > x1) x1 = v[i].x;
+        if (v[i].y < y0) y0 = v[i].y; if (v[i].y > y1) y1 = v[i].y;
+    }
+    for (int i = 0; i + 2 < n; i += 3) {
+        float ar = ((v[i + 1].x - v[i].x) * (v[i + 2].y - v[i].y) - (v[i + 1].y - v[i].y) * (v[i + 2].x - v[i].x)) * 0.5f;
+        area += ar < 0 ? -ar : ar;
+    }
+    /* clip space: the whole picture is -1..1 both ways, area 4; side-by-side strips add up to it */
+    if (x0 > -0.999f || x1 < 0.999f || y0 > -0.999f || y1 < 0.999f || area < 3.99f || area > 4.0f * (x1 - x0) * (y1 - y0) / 4.0f + 0.01f) return 0;
+    if (rgb) {
+        float c[4] = {v[0].r / 255.0f, v[0].g / 255.0f, v[0].b / 255.0f, v[0].a / 255.0f};
+        ID3D11DeviceContext_ClearRenderTargetView(g_ctx, g->rtv, c);
+    }
+    UINT flags = (z ? D3D11_CLEAR_DEPTH : 0) | (a ? D3D11_CLEAR_STENCIL : 0);
+    if (flags) {
+        float d = v[0].z; d = d < 0 ? 0 : d > 1 ? 1 : d;
+        ID3D11DeviceContext_ClearDepthStencilView(g_ctx, g->dsv, flags, d, (UINT8)(v[0].a < 0 ? 0 : v[0].a > 255 ? 255 : v[0].a));
+    }
+    g_gd_fastclears++;
+    return 1;
+}
+
+static int g_gb_through;                  /* the batch's draws are 2D (through mode): for the speed log */
 static void gd_add_triangle(const Vtx *a, const Vtx *b, const Vtx *c, int through)
 {
+    g_gb_through = through;
     const Raster *Q = &g_gb_state;
     float area = (b->x - a->x) * (c->y - a->y) - (b->y - a->y) * (c->x - a->x);
     if (area == 0) return;
@@ -344,6 +473,7 @@ static void gd_add_triangle(const Vtx *a, const Vtx *b, const Vtx *c, int throug
 
 static void gd_add_sprite(const Vtx *a, const Vtx *b, int through)
 {
+    g_gb_through = through;
     const Raster *Q = &g_gb_state;
     if (g_ngb + 6 > GD_BATCH) gd_submit();
     gd_count_area(Q->t, fabsf((b->x - a->x) * (b->y - a->y)));
@@ -361,7 +491,21 @@ static void gd_add_sprite(const Vtx *a, const Vtx *b, int through)
     }
 }
 
+static void gd_submit_(void);
 static void gd_submit(void)
+{
+    if (!g_ngb) return;
+    extern u64 g_perf_submit_us;
+    u64 t0 = now_us();
+    gd_submit_();
+    g_perf_submit_us += now_us() - t0;
+}
+static D3D11_BLEND gd_one_output(D3D11_BLEND b)
+{
+    return b == D3D11_BLEND_SRC1_COLOR ? D3D11_BLEND_SRC_COLOR : b == D3D11_BLEND_INV_SRC1_COLOR ? D3D11_BLEND_INV_SRC_COLOR :
+           b == D3D11_BLEND_SRC1_ALPHA ? D3D11_BLEND_SRC_ALPHA : b == D3D11_BLEND_INV_SRC1_ALPHA ? D3D11_BLEND_INV_SRC_ALPHA : b;
+}
+static void gd_submit_(void)
 {
     if (!g_ngb) return;
     const Raster *Q = &g_gb_state;
@@ -370,6 +514,7 @@ static void gd_submit(void)
     int n = g_ngb;
     g_ngb = 0;
     if (!g) return;
+    if (Q->clear && gd_fast_clear(Q, g, n)) { g->snap_stale = 1; t->gpu_dirty = 1; return; }
 
     /* vertices */
     UINT bytes = (UINT)n * sizeof(GdVert);
@@ -391,7 +536,9 @@ static void gd_submit(void)
     int st_alpha = !Q->clear && Q->stencil_on && (Q->szpass == 1 || Q->szpass == 2) && (Q->amaskw >> 24) != 255;
     if (st_alpha) { k.m2[2] = 1; k.m2[3] = Q->szpass == 2 ? Q->sref : 0; }
     for (int i = 0; i < 3; i++) { k.tenv[i] = Q->tenv[i] / 255.0f; k.fogc[i] = Q->fogc[i] / 255.0f; }
-    if (Q->tex_on && Q->tex_rt && Q->depal) { k.m3[0] = 1; k.m3[1] = Q->dp_shift; k.m3[2] = Q->dp_mask; k.m3[3] = Q->dp_start | Q->tex_rt->fmt << 8; }
+    k.ex[0] = (float)Q->uv_w;
+    if (Q->tex_on && (Q->tex_vram || (Q->tex_rt && Q->depal == 2))) { k.fogc[3] = (float)Q->s; k.tenv[3] = 0.05f / (float)(Q->uv_w ? Q->uv_w : 1); }
+    if (Q->tex_on && Q->tex_rt && Q->depal) { k.m3[0] = Q->depal; k.m3[1] = Q->dp_shift; k.m3[2] = Q->dp_mask; k.m3[3] = Q->dp_start | Q->tex_rt->fmt << 8; }
     k.uvxf[0] = Q->uvxf[0]; k.uvxf[1] = Q->uvxf[1]; k.uvxf[2] = Q->uvxf[2]; k.uvxf[3] = Q->uvxf[3];
     if (SUCCEEDED(ID3D11DeviceContext_Map(g_ctx, (ID3D11Resource *)g_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
         memcpy(m.pData, &k, sizeof k);
@@ -450,6 +597,11 @@ static void gd_submit(void)
         rb->SrcBlend = D3D11_BLEND_ONE; rb->DestBlend = D3D11_BLEND_ZERO; rb->BlendOp = D3D11_BLEND_OP_ADD;
     }
 
+    ID3D11PixelShader *special = gd_pixel_shader(&k);
+    if (special != g_ps && !k.m2[2]) {           /* it has one output: its own alpha is what the blending uses */
+        rb->SrcBlend = gd_one_output(rb->SrcBlend); rb->DestBlend = gd_one_output(rb->DestBlend);
+    }
+
     /* depth and stencil */
     D3D11_DEPTH_STENCIL_DESC dd;
     memset(&dd, 0, sizeof dd);
@@ -483,7 +635,6 @@ static void gd_submit(void)
             sref = (UINT)Q->sref;
         }
     }
-
     D3D11_VIEWPORT vp = {0, 0, (float)g->W, (float)g->H, 0, 1};
     D3D11_RECT sc = {Q->sx0, Q->sy0, Q->sx1 + 1, Q->sy1 + 1};
     { ID3D11ShaderResourceView *none[2] = {NULL, NULL}; ID3D11DeviceContext_PSSetShaderResources(g_ctx, 0, 2, none); }
@@ -497,7 +648,7 @@ static void gd_submit(void)
     ID3D11DeviceContext_IASetPrimitiveTopology(g_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext_IASetVertexBuffers(g_ctx, 0, 1, &g_vb, &stride, &off);
     ID3D11DeviceContext_VSSetShader(g_ctx, g_vs, NULL, 0);
-    ID3D11DeviceContext_PSSetShader(g_ctx, g_ps, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(g_ctx, special, NULL, 0);
     ID3D11DeviceContext_PSSetConstantBuffers(g_ctx, 0, 1, &g_cb);
     ID3D11ShaderResourceView *srvs[2] = {srv, k.m3[0] && Q->gd_pal ? ((GdTex *)Q->gd_pal)->srv : NULL};
     ID3D11DeviceContext_PSSetShaderResources(g_ctx, 0, 2, srvs);
@@ -505,7 +656,19 @@ static void gd_submit(void)
     if (Q->tex_rt) si |= 6;
     if (k.m3[0]) si &= ~1;                    /* indices can't be blended: read single pixels */
     ID3D11DeviceContext_PSSetSamplers(g_ctx, 0, 1, &g_samp[si]);
-    ID3D11DeviceContext_Draw(g_ctx, (UINT)n, first);
+    {   /* NATIVE_GPU_STATS=2: pixels shaded per picture buffer and kind of draw (slow; for finding overdraw) */
+        static int detail = -1; if (detail < 0) detail = getenv("NATIVE_GPU_STATS") && atoi(getenv("NATIVE_GPU_STATS")) >= 2;
+        ID3D11Query *q = NULL;
+        if (detail) { D3D11_QUERY_DESC qd = {D3D11_QUERY_PIPELINE_STATISTICS, 0}; ID3D11Device_CreateQuery(g_dev, &qd, &q); if (q) ID3D11DeviceContext_Begin(g_ctx, (ID3D11Asynchronous *)q); }
+        ID3D11DeviceContext_Draw(g_ctx, (UINT)n, first);
+        if (q) {
+            ID3D11DeviceContext_End(g_ctx, (ID3D11Asynchronous *)q);
+            D3D11_QUERY_DATA_PIPELINE_STATISTICS st;
+            while (ID3D11DeviceContext_GetData(g_ctx, (ID3D11Asynchronous *)q, &st, sizeof st, 0) == S_FALSE) SwitchToThread();
+            ID3D11Query_Release(q);
+            gd_detail_add(Q, st.PSInvocations, (u64)n / 3);
+        }
+    }
     g_gd_batches++;
     g->snap_stale = 1;
     t->gpu_dirty = 1;
@@ -513,6 +676,24 @@ static void gd_submit(void)
 }
 
 /* ------------------------------------------------------------------ speed log: what Direct3D really did */
+
+static struct { u32 key; u64 px, tris, batches; } g_det[48];
+static void gd_detail_add(const Raster *Q, u64 px, u64 tris)
+{
+    u32 key = (Q->t->addr & 0x3FFFFF) << 8 | (Q->clear ? 0x80 : 0) | (Q->tex_rt ? 0x40 : 0) | (Q->blend_on ? 0x20 : 0) | (Q->tex_on ? 0x10 : 0) | (g_gb_through ? 1 : 0);
+    for (int i = 0; i < 48; i++)
+        if (g_det[i].key == key || !g_det[i].batches) { g_det[i].key = key; g_det[i].px += px; g_det[i].tris += tris; g_det[i].batches++; return; }
+}
+static void gd_detail_report(int frames)
+{
+    for (int i = 0; i < 48 && g_det[i].batches; i++) {
+        u32 k = g_det[i].key;
+        rt_log("   shaded %6.2f Mpx/picture  target 04%06X %s%s%s%s%s  (%llu batches, %llu triangles)", g_det[i].px / (double)frames / 1e6,
+               k >> 8, k & 1 ? "2D" : "3D", k & 0x80 ? " clear" : "", k & 0x40 ? " reads-target" : "", k & 0x20 ? " blend" : "", k & 0x10 ? " textured" : "",
+               (unsigned long long)g_det[i].batches, (unsigned long long)g_det[i].tris);
+    }
+    memset(g_det, 0, sizeof g_det);
+}
 
 static ID3D11Query *g_pq;
 static int g_pq_frames;
@@ -533,6 +714,7 @@ static void gd_stats_tick(void)
     while (ID3D11DeviceContext_GetData(g_ctx, (ID3D11Asynchronous *)g_pq, &st, sizeof st, 0) == S_FALSE) SwitchToThread();
     rt_log("Direct3D, per picture: %.2f M pixels shaded, %.0f triangles drawn (%.0f after clipping)",
            st.PSInvocations / 30.0 / 1e6, st.CInvocations / 30.0, st.CPrimitives / 30.0);
+    gd_detail_report(30);
     ID3D11DeviceContext_Begin(g_ctx, (ID3D11Asynchronous *)g_pq);
     g_pq_frames = 0;
 }
@@ -560,7 +742,7 @@ static int gd_present(Target *t, HWND hwnd, int widescreen)
         sd.OutputWindow = hwnd;
         sd.Windowed = TRUE;
         /* Flip model: the compositor takes the picture as it is, no extra copy through the
-           desktop (the old blit model cost more than drawing the whole frame with WARP). */
+           desktop (the old blit model cost more than drawing the whole frame in Direct3D). */
         sd.SwapEffect = getenv("NATIVE_BLIT_PRESENT") ? DXGI_SWAP_EFFECT_DISCARD : DXGI_SWAP_EFFECT_FLIP_DISCARD;
         if (sd.SwapEffect == DXGI_SWAP_EFFECT_DISCARD) sd.BufferCount = 1;
         if (fa) {
@@ -622,7 +804,7 @@ static int gd_present(Target *t, HWND hwnd, int widescreen)
     ID3D11ShaderResourceView *none = NULL;
     ID3D11DeviceContext_PSSetShaderResources(g_ctx, 0, 1, &none);
     ID3D11DeviceContext_Flush(g_ctx);
-    { u64 t0 = gd_now_us(); IDXGISwapChain_Present(g_swap, 0, 0); g_gd_present_us += gd_now_us() - t0; }
+    { u64 t0 = gd_now_us(); IDXGISwapChain_Present(g_swap, 0, 0); g_gd_present_us += gd_now_us() - t0; g_gd_presents++; }
     /* flip model: the back buffer's view must be bound again each frame (kept, D3D11 rotates it) */
     gd_stats_tick();
     return 1;

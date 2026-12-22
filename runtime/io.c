@@ -288,7 +288,13 @@ u32 io_Open(CPU *c)
     return (u32)r;
 }
 u32 io_Close(CPU *c) { if (!fd_get(A(0))) return ERR_BAD_FILE; do_close(A(0)); return 0; }
-u32 io_Read(CPU *c) { return (u32)do_read(A(0), A(1), A(2)); }
+u32 io_Read(CPU *c)
+{
+    u32 r = (u32)do_read(A(0), A(1), A(2));
+    PspFile *f = fd_get(A(0));
+    if (f && f->kind == DEV_UMD) thread_let_others(500);
+    return r;
+}
 
 u32 io_Write(CPU *c)
 {

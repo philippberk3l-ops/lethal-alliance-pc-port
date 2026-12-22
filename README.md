@@ -34,7 +34,7 @@ The launcher builds the game and starts it, and builds again by itself whenever 
 ## Features
 
 - Keyboard, and Xbox-style controllers (XInput).
-- Sharper picture: up to 4 times the PSP's resolution, 16:9 widescreen, smooth textures, full screen. Drawn with Direct3D 11 on the processor (WARP).
+- Sharper picture: up to 4 times the PSP's resolution, 16:9 widescreen, smooth textures, full screen. HD textures from a `textures` folder (make a pack from your own copy with `tools/upscale_textures.py`). Drawn with Direct3D 11 on the processor (WARP).
 - The game's movies with their sound.
 - F12 saves a bug report (a screenshot, every picture buffer and the list of what was drawn) into `bug_reports`.
 
