@@ -54,6 +54,10 @@ def find_iso():
 
 
 def find_zig():
+    """The Zig compiler: the one the released exe unpacked next to this file, or an installed one."""
+    mine = os.path.join(HERE, "zig", "zig.exe")
+    if os.path.isfile(mine):
+        return mine
     z = shutil.which("zig")
     if z:
         return z
@@ -63,8 +67,8 @@ def find_zig():
         for dirpath, _, files in os.walk(os.path.join(root, "Microsoft", "WinGet", "Packages")):
             if "zig.exe" in files:
                 return os.path.join(dirpath, "zig.exe")
-    sys.exit("Building needs the Zig C compiler (free). Install it once with:  winget install zig.zig\n"
-             "then start this again.")
+    sys.exit("Building needs the Zig C compiler. The released LethalAlliancePC.exe brings it along: start that instead,\n"
+             "or put zig.exe on the PATH.")
 
 
 def fingerprint(iso):

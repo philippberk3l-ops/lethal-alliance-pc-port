@@ -211,10 +211,18 @@ u32 ctrl_ReadBufferPositive(CPU *c)
 
 static u64 unix_us(void)
 {
-    FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
-    u64 t = ((u64)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
-    return t / 10 - 11644473600000000ull;
+    /* The Windows date only moves on in jumps of up to 16 ms. Two game frames inside one jump got a frame time of 0,
+       and the capes then divided by it: their points became invalid numbers and stayed so. So the date is read once,
+       the fine clock counts on from there, and no two readings are ever the same. */
+    static u64 base, last;
+    if (!base) {
+        FILETIME ft;
+        GetSystemTimeAsFileTime(&ft);
+        base = (((u64)ft.dwHighDateTime << 32 | ft.dwLowDateTime) - 116444736000000000ull) / 10 - now_us();
+    }
+    u64 t = base + now_us();
+    if (t <= last) t = last + 1;
+    return last = t;
 }
 
 u32 rtc_GetCurrentTick(CPU *c)

@@ -5,11 +5,13 @@ Everything in the releases is built from the code in this repository, and you ca
 ## What the programs do
 
 - **The launcher** (`LethalAlliancePC.exe`, built from `launcher.py`) reads your own ISO, runs the translator
-  (`psp2c.py`) on it, compiles the result with the Zig compiler installed on your PC, and starts the game it built.
+  (`psp2c.py`) on it, compiles the result with the Zig compiler, and starts the game it built.
   It writes only into the game's folder (`LethalAlliancePC_update`, `LethalAlliancePC_recomp`,
   `LethalAlliancePC_build`, `LethalAllianceNative.exe`, `native_*.txt`).
 - **The game** (`LethalAllianceNative.exe`, built on your PC) reads the game files from the ISO, and writes its saves, settings and reports
   into the same folder. When it learns new code, it starts the launcher next to it.
+- **The C compiler:** `LethalAlliancePC.exe` carries the official Zig compiler (without its manual, otherwise unchanged), which the launcher
+  unpacks once into `LethalAlliancePC_update\zig`. Its licence is in `ZIG_LICENSE.txt`.
 
 ## What they never do
 
