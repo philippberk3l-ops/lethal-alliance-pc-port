@@ -1,5 +1,10 @@
 Lethal Alliance PC - changes
 
+0.4.7
+- Nothing to install any more: LethalAlliancePC.exe brings everything it needs. It is about 85 MB now.
+- The game's clock is exact now. It moved in jumps, so two pictures in a row could measure a frame time of 0;
+  in The Force Unleashed, which has the same engine, that broke the capes.
+
 0.4.6
 - No more endless black screen after some movies (Mustafar's last section and the first two on
   Tatooine among them): the game starts reading a movie and only then sets its count of read

@@ -28,6 +28,40 @@ def sha256(path):
     return h.hexdigest()
 
 
+def zig_folder():
+    """The installed Zig (winget install zig.zig): its folder, with zig.exe, lib and LICENSE."""
+    z = shutil.which("zig")
+    if z and os.path.isdir(os.path.join(os.path.dirname(os.path.realpath(z)), "lib")):
+        return os.path.dirname(os.path.realpath(z))
+    for dirpath, _, files in os.walk(os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet", "Packages")):
+        if "zig.exe" in files and os.path.isdir(os.path.join(dirpath, "lib")):
+            return dirpath
+    sys.exit("Zig not found: install it with  winget install zig.zig")
+
+
+def add_zig(exe, tmp, out):
+    """Puts Zig (MIT licence, unchanged but for its manual) into the launcher, in front of the PyInstaller archive,
+    so players need nothing else. launcher.py (carried_zig) finds it there."""
+    zig_dir, packed = zig_folder(), os.path.join(tmp, "zig.zip")
+    with zipfile.ZipFile(packed, "w", zipfile.ZIP_LZMA) as z:
+        for root, dirs, files in os.walk(zig_dir):
+            dirs[:] = sorted(d for d in dirs if not (root == zig_dir and d == "doc"))
+            for name in sorted(files):
+                full = os.path.join(root, name)
+                z.write(full, os.path.relpath(full, zig_dir))
+    with open(packed, "rb") as f:
+        zig = f.read()
+    with open(exe, "rb") as f:
+        data = f.read()
+    k = data.rfind(b"MEI\014\013\012\013\016")      # the archive's end mark: 88 bytes, its size at +8
+    start = k + 88 - int.from_bytes(data[k + 8:k + 12], "big")
+    if k < 0 or start <= 0:
+        sys.exit("The PyInstaller archive wasn't found in " + exe)
+    with open(exe, "wb") as f:
+        f.write(data[:start] + zig + len(zig).to_bytes(8, "little") + b"NATIVEZG" + data[start:])
+    shutil.copyfile(os.path.join(zig_dir, "LICENSE"), os.path.join(out, "ZIG_LICENSE.txt"))
+
+
 def main(out):
     with open(os.path.join(HERE, "VERSION.txt"), encoding="ascii") as f:
         version = f.read().strip()
@@ -43,6 +77,7 @@ def main(out):
         subprocess.run([sys.executable, "-m", "PyInstaller", "--onefile", "--console", "--noconfirm", "--name", "LethalAlliancePC",
                         "--add-data", f"{bundle}{os.pathsep}bundle", "--distpath", out,
                         "--workpath", os.path.join(tmp, "work"), "--specpath", tmp, os.path.join(HERE, "launcher.py")], check=True)
+        add_zig(os.path.join(out, "LethalAlliancePC.exe"), tmp, out)
     menu = os.path.join(out, "LethalAllianceMenu.exe")
     subprocess.run(["zig", "cc", "-target", "x86_64-windows-gnu", "-O2", "-municode", "-Wl,--subsystem,windows",
                     os.path.join(HERE, "menu.c"), "-lgdi32", "-luser32", "-lshell32", "-ladvapi32", "-o", menu], check=True)
@@ -55,6 +90,7 @@ def main(out):
             z.write(os.path.join(out, e), e)
         for rel in BESIDE:
             z.write(os.path.join(HERE, rel), rel)
+        z.write(os.path.join(out, "ZIG_LICENSE.txt"), "ZIG_LICENSE.txt")
     with open(os.path.join(out, "SHA256SUMS.txt"), "w", encoding="ascii", newline="\n") as f:
         for name in exes + [zip_name]:
             f.write(f"{sha256(os.path.join(out, name))}  {name}\n")
