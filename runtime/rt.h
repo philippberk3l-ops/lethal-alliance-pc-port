@@ -92,6 +92,7 @@ typedef struct {
     int volume;         /* 0-100 */
     int log_hle;        /* log every system call */
     int renderer;       /* always 1 (Direct3D WARP); the built-in renderer is only the backup when WARP fails */
+    int hd;             /* use the replacement textures in textures\ */
 } Settings;
 extern Settings g_set;
 void settings_load(void);

@@ -352,7 +352,8 @@ u32 mpeg_RingbufferPut(CPU *c)
     SW(rb + 0x08, LW(rb + 0x08) + got);
     ring_update();
     if (mlog()) { static u32 lastrb; if (rb != lastrb) { lastrb = rb; u32 pl = rb - 0x28; rt_log("mpeg: player %08X skip buttons %08X (all needed: %d)", pl, LW(pl + 0xD8), *(u8 *)PTR(pl + 0xDC)); } }
-    if (mlog()) rt_log("mpeg: put %u packets, %zu of %u bytes read, video %zu bytes queued", got, g_ps.len, g_stream_size, g_v.q.len - g_v.pos);
+    if (mlog()) rt_log("mpeg: put %u packets, %zu of %u bytes read, video %zu bytes queued, the game had counted %u of %u, thread %s", got, g_ps.len, g_stream_size,
+                       g_v.q.len - g_v.pos, LW(rb - 0x28 + 28), LW(LW(rb - 0x28 + 368) + 264), g_cur->name);
     return got;
 }
 

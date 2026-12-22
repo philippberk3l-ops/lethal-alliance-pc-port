@@ -51,10 +51,30 @@ def load_bmp(path):
     return Image.fromarray(px[..., [2, 1, 0, 3]].copy(), "RGBA")
 
 
+def repeats(a, axis):
+    """True when the picture carries on from one edge to the opposite one, as floors and walls do."""
+    import numpy as np
+    a = np.moveaxis(a, axis, 0)
+    inner = np.abs(np.diff(a, axis=0)).mean()
+    return np.abs(a[0] - a[-1]).mean() <= 1.6 * inner + 0.01
+
+
+def pad_edges(a, pad):
+    """Edges for the upscaler to look past: the opposite side for repeating pictures, else the edge itself.
+    Without this each copy of a repeating texture ends in a visible seam."""
+    import numpy as np
+    for axis in (0, 1):
+        n = [(0, 0)] * a.ndim
+        n[axis] = (pad, pad)
+        a = np.pad(a, n, mode="wrap" if repeats(a, axis) else "edge")
+    return a
+
+
 class OnnxUpscaler:
-    def __init__(self, path, tile=128):
+    def __init__(self, path, tile=128, threads=0):
         import onnxruntime as ort
         so = ort.SessionOptions()
+        so.intra_op_num_threads = threads
         self.s = ort.InferenceSession(str(path), so, providers=["CPUExecutionProvider"])
         self.inp = self.s.get_inputs()[0].name
         self.tile = tile
@@ -89,6 +109,8 @@ def main() -> int:
     ap.add_argument("--scale", type=int, choices=(2, 3, 4), default=2, help="final size factor (default: 2)")
     ap.add_argument("--model", type=Path, help="an ONNX super-resolution model (runs on the processor)")
     ap.add_argument("--min-size", type=int, default=16, help="leave textures smaller than this (either side) alone")
+    ap.add_argument("--max-size", type=int, default=1024, help="longest side of a written texture (default: 1024)")
+    ap.add_argument("--threads", type=int, default=0, help="processor threads for the model (default: all)")
     args = ap.parse_args()
     try:
         import numpy as np
@@ -99,7 +121,7 @@ def main() -> int:
     ai = None
     if args.model:
         try:
-            ai = OnnxUpscaler(args.model)
+            ai = OnnxUpscaler(args.model, threads=args.threads)
         except ImportError:
             print("--model needs onnxruntime: python -m pip install onnxruntime", file=sys.stderr)
             return 2
@@ -115,15 +137,20 @@ def main() -> int:
     for path in todo:
         rgba = load_bmp(path)
         w, h = rgba.size
-        if w < args.min_size or h < args.min_size or w * args.scale > 4096 or h * args.scale > 4096:
+        scale = args.scale
+        while scale > 1 and max(w, h) * scale > args.max_size:
+            scale //= 2
+        if w < args.min_size or h < args.min_size or scale < 2:
             skipped += 1
             done += 1
             bar(done, len(todo), t0)
             continue
-        size = (w * args.scale, h * args.scale)
+        size = (w * scale, h * scale)
         a = np.asarray(rgba, np.float32) / 255.0
         if ai:
-            up = ai.run(a[..., :3])
+            up = ai.run(pad_edges(a[..., :3], 8))
+            e = 8 * ai.factor
+            up = up[e:-e, e:-e]
             rgb = Image.fromarray((up * 255 + 0.5).astype(np.uint8), "RGB")
             if rgb.size != size:
                 rgb = rgb.resize(size, Image.Resampling.LANCZOS)

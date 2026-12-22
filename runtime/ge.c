@@ -346,7 +346,8 @@ static u32 *texture_override(u32 addr, int fmt, int w, int h, const u32 *px0, in
     if (have_dir < 0) {
         snprintf(path, sizeof path, "%s\\textures", g_exe_dir);
         DWORD at = GetFileAttributesA(path);
-        have_dir = at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_DIRECTORY);
+        have_dir = g_set.hd && at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_DIRECTORY);
+        rt_log("HD textures: %s", have_dir ? "on" : g_set.hd ? "no textures folder" : "off");
     }
     if (!have_dir) return NULL;
     texture_asset_name(name, sizeof name, px0, fmt, w, h);
@@ -1475,7 +1476,7 @@ static void setup_raster(void)
             TexEntry *te = get_texture();
             R.tex = te->px; R.tex_w = te->texw; R.tex_h = te->texh;
             R.uv_w = te->w; R.uv_h = te->h;     /* through-mode texel coordinates count the game's own texels, not an HD replacement's */
-            if (g_gd) { if (!te->gd) te->gd = gd_tex_new(te->texw, te->texh, te->px); R.gd_tex = te->gd; }
+            if (g_gd) { if (!te->gd) te->gd = te->texw > te->w ? gd_tex_new_hd(te->texw, te->texh, te->px, te->w, te->h) : gd_tex_new(te->texw, te->texh, te->px); R.gd_tex = te->gd; }
         }
         R.tex_vram = !R.tex_rt && (cmd[0xA8] & 0x0F0000u) == 0x040000u;
         R.tex_linear = g_set.smooth ? 1 : ((cmd[0xC6] >> 8) & 1);

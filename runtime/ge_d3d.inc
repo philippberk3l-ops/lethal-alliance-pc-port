@@ -196,7 +196,8 @@ static int gd_init(void)
     ID3D11Device_CreateRasterizerState(g_dev, &rd, &g_rs);
     for (int i = 0; i < 8; i++) {
         D3D11_SAMPLER_DESC s = {0};
-        s.Filter = (i & 1) ? D3D11_FILTER_MIN_MAG_MIP_LINEAR : D3D11_FILTER_MIN_MAG_MIP_POINT;
+        /* the nearest size of an enlarged texture, not a blend of two: a blend costs WARP twice the reading */
+        s.Filter = !(i & 1) ? D3D11_FILTER_MIN_MAG_MIP_POINT : getenv("NATIVE_TRILINEAR") ? D3D11_FILTER_MIN_MAG_MIP_LINEAR : D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
         s.AddressU = (i & 2) ? D3D11_TEXTURE_ADDRESS_CLAMP : D3D11_TEXTURE_ADDRESS_WRAP;
         s.AddressV = (i & 4) ? D3D11_TEXTURE_ADDRESS_CLAMP : D3D11_TEXTURE_ADDRESS_WRAP;
         s.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -269,6 +270,39 @@ static GdTex *gd_tex_new(int w, int h, const u32 *px)
     D3D11_SUBRESOURCE_DATA sd = {px, (UINT)w * 4, 0};
     ID3D11Device_CreateTexture2D(g_dev, &d, &sd, &t->tex);
     ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)t->tex, NULL, &t->srv);
+    return t;
+}
+
+/* An enlarged texture, with smaller copies for the distance down to the size the game made: one big
+   picture alone would shimmer far away and be slow to read. Not smaller than that, because pictures
+   that share one texture would run into each other. Colours are weighted by alpha. */
+static GdTex *gd_tex_new_hd(int w, int h, const u32 *px, int gamew, int gameh)
+{
+    D3D11_SUBRESOURCE_DATA sd[8]; u32 *own[8] = {0};
+    int n = 1, lw = w, lh = h;
+    sd[0].pSysMem = px; sd[0].SysMemPitch = (UINT)w * 4; sd[0].SysMemSlicePitch = 0;
+    const u32 *from = px;
+    while (n < 8 && lw / 2 >= gamew && lh / 2 >= gameh && !(lw & 1) && !(lh & 1)) {
+        int nw = lw / 2, nh = lh / 2;
+        u32 *to = malloc((size_t)nw * nh * 4);
+        if (!to) break;
+        for (int y = 0; y < nh; y++) for (int x = 0; x < nw; x++) {
+            const u32 *q = from + (size_t)y * 2 * lw + x * 2;
+            u32 p[4] = {q[0], q[1], q[lw], q[lw + 1]}, a = 0, c[3] = {0, 0, 0}, r = 0;
+            for (int i = 0; i < 4; i++) a += p[i] >> 24;
+            for (int i = 0; i < 4; i++) { u32 k = a ? p[i] >> 24 : 1; for (int j = 0; j < 3; j++) c[j] += ((p[i] >> (j * 8)) & 255) * k; }
+            u32 d = a ? a : 4;
+            for (int j = 0; j < 3; j++) r |= ((c[j] + d / 2) / d) << (j * 8);
+            to[(size_t)y * nw + x] = r | ((a + 2) / 4) << 24;
+        }
+        sd[n].pSysMem = to; sd[n].SysMemPitch = (UINT)nw * 4; sd[n].SysMemSlicePitch = 0;
+        own[n++] = to; from = to; lw = nw; lh = nh;
+    }
+    GdTex *t = calloc(1, sizeof *t);
+    D3D11_TEXTURE2D_DESC d = {(UINT)w, (UINT)h, (UINT)n, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    if (SUCCEEDED(ID3D11Device_CreateTexture2D(g_dev, &d, sd, &t->tex)))
+        ID3D11Device_CreateShaderResourceView(g_dev, (ID3D11Resource *)t->tex, NULL, &t->srv);
+    for (int i = 1; i < n; i++) free(own[i]);
     return t;
 }
 

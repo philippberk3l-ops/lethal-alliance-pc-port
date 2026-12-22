@@ -25,13 +25,13 @@ static HANDLE game;                       /* the started launcher, while it runs
 static int hover = -1;
 static int page;                          /* 0 play, 1 settings, 2 updates, 3 controls */
 
-static int scale_sel = 2, wide_sel, smooth_sel = 1, full_sel, lang_sel = 1;
+static int scale_sel = 2, wide_sel, smooth_sel = 1, hd_sel = 1, full_sel, lang_sel = 1;
 static wchar_t last_when[64], last_why[200], cpu_name[128], built_when[64], iso_name[260];
 static int has_avx2, built, update_waiting;
 
 enum { B_NAV0, B_NAV1, B_NAV2, B_NAV3, B_PLAY, B_LOG, B_FOLDER, B_CLEAN,
        B_SC1, B_SC2, B_SC3, B_SC4, B_WS0, B_WS1, B_SM1, B_SM0, B_WIN, B_FULL,
-       B_L1, B_L2, B_L3, B_L4, B_L5, B_CK_FULL, B_CK_WIDE, B_CK_SMOOTH, B_MIN, B_CLOSE, B_N };
+       B_L1, B_L2, B_L3, B_L4, B_L5, B_CK_FULL, B_CK_WIDE, B_CK_SMOOTH, B_MIN, B_CLOSE, B_HD, B_N };
 /* left, top, width, height at 96 dpi; and the page each one is on (-1: all) */
 static const struct { int x, y, w, h, page; } box[B_N] = {
     {22, 140, 196, 44, -1}, {22, 196, 196, 44, -1}, {22, 252, 196, 44, -1}, {22, 308, 196, 44, -1},
@@ -44,6 +44,7 @@ static const struct { int x, y, w, h, page; } box[B_N] = {
     {MX, 514, 120, 38, 1}, {MX + 130, 514, 120, 38, 1}, {MX + 260, 514, 120, 38, 1}, {MX + 390, 514, 120, 38, 1}, {MX + 520, 514, 120, 38, 1},
     {MX, 236, 120, 22, 0}, {MX + 130, 236, 110, 22, 0}, {MX + 250, 236, 150, 22, 0},
     {W0 - 92, 6, 40, 32, -1}, {W0 - 48, 6, 40, 32, -1},
+    {MX + 480, 346, 160, 38, 1},
 };
 
 static int S(int v) { return MulDiv(v, dpi, 96); }
@@ -82,6 +83,7 @@ static const char defaults[] =
     "scale=2\n"
     "# widescreen: 1 = fill a 16:9 screen\nwidescreen=0\n"
     "# smooth: 1 = smooth (filtered) textures\nsmooth=1\n"
+    "# hd: 1 = use the HD textures in the textures folder, if there is one\nhd=1\n"
     "fullscreen=0\nvsync=1\nvolume=80\n"
     "# language: 1 English, 2 French, 3 Spanish, 4 German, 5 Italian\nlanguage=1\n"
     "# confirm_cross: 1 = Cross confirms, Circle cancels\nconfirm_cross=1\n"
@@ -124,6 +126,7 @@ static void load_settings(void)
     if (scale_sel < 1 || scale_sel > 4) scale_sel = 2;
     wide_sel = get_setting(b, "widescreen", 0) != 0;
     smooth_sel = get_setting(b, "smooth", 1) != 0;
+    hd_sel = get_setting(b, "hd", 1) != 0;
     full_sel = get_setting(b, "fullscreen", 0) != 0;
     lang_sel = get_setting(b, "language", 1);
     if (lang_sel < 1 || lang_sel > 5) lang_sel = 1;
@@ -409,6 +412,7 @@ static void click(int b)
     case B_SC1: case B_SC2: case B_SC3: case B_SC4: scale_sel = b - B_SC1 + 1; set_setting("scale", scale_sel); break;
     case B_WS0: case B_WS1: wide_sel = b == B_WS1; set_setting("widescreen", wide_sel); break;
     case B_SM1: case B_SM0: smooth_sel = b == B_SM1; set_setting("smooth", smooth_sel); break;
+    case B_HD: hd_sel = !hd_sel; set_setting("hd", hd_sel); break;
     case B_WIN: case B_FULL: full_sel = b == B_FULL; set_setting("fullscreen", full_sel); break;
     case B_L1: case B_L2: case B_L3: case B_L4: case B_L5: lang_sel = b - B_L1 + 1; set_setting("language", lang_sel); break;
     case B_CK_FULL: full_sel = !full_sel; set_setting("fullscreen", full_sel); break;
@@ -550,6 +554,7 @@ static void page_settings(HDC dc)
     label(dc, 322, L"TEXTURES");
     choice(dc, B_SM1, L"Smooth", smooth_sel);
     choice(dc, B_SM0, L"Sharp, as the PSP", !smooth_sel);
+    choice(dc, B_HD, hd_sel ? L"HD pack: on" : L"HD pack: off", hd_sel);
     label(dc, 406, L"SCREEN");
     choice(dc, B_WIN, L"Window", !full_sel);
     choice(dc, B_FULL, L"Full screen", full_sel);
