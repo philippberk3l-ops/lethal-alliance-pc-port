@@ -1,6 +1,8 @@
 Star Wars: Lethal Alliance - PC (a native PC version of the PSP game)
 
 This is an unofficial fan project. No game files are included, and none will ever be provided. Bring your own copy.
+- No game data is included.
+- Nothing is extracted. The game's files and archives are read in place, straight from your ISO, which is never changed.
 
 HOW TO INSTALL: you need LethalAlliancePC.exe and your own copy of the game as an ISO.
 
