@@ -33,5 +33,6 @@ LEGAL: not affiliated with, endorsed by or sponsored by Lucasfilm, LucasArts, Di
 Star Wars and all related names and marks belong to their owners. PSP is a trademark of Sony Interactive Entertainment.
 This release holds only original code (the launcher, the translator, the runtime and the start menu). It contains no
 game code, game data or assets. Provided as it is, with no warranty.
-RIGHTS HOLDERS: if Sony, Lucasfilm, Disney or any other rights holder has a problem with this project, please open an issue
-at github.com/philippberk3l-ops/lethal-alliance-pc-port/issues. I'll take it down.
+RIGHTS HOLDERS: if Sony, Lucasfilm, Disney or any other rights holder has a problem with this project, please contact me
+first: open an issue at github.com/philippberk3l-ops/lethal-alliance-pc-port/issues and I'll answer. If you want it gone,
+I'll take it down myself.
