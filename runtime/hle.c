@@ -213,7 +213,8 @@ static u64 unix_us(void)
 {
     /* The Windows date only moves on in jumps of up to 16 ms. Two game frames inside one jump got a frame time of 0,
        and the capes then divided by it: their points became invalid numbers and stayed so. So the date is read once,
-       the fine clock counts on from there, and no two readings are ever the same. */
+       the fine clock counts on from there. It must never be pushed ahead: a game may wait by reading it over and over,
+       and one microsecond added per reading ended such a wait in half the time and left the clock seconds too far on. */
     static u64 base, last;
     if (!base) {
         FILETIME ft;
@@ -221,7 +222,7 @@ static u64 unix_us(void)
         base = (((u64)ft.dwHighDateTime << 32 | ft.dwLowDateTime) - 116444736000000000ull) / 10 - now_us();
     }
     u64 t = base + now_us();
-    if (t <= last) t = last + 1;
+    if (t < last) t = last;
     return last = t;
 }
 
