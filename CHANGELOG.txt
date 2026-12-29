@@ -1,5 +1,15 @@
 Lethal Alliance PC - changes
 
+0.4.8
+- The game's clock no longer runs ahead when the game waits by reading it. In The Force Unleashed, which has the same
+  engine, that made the menus run at double speed.
+- The volume a level sets for the music goes to the music, not to the sound effects.
+- Sound effects are clean: played higher or lower than recorded they were harsh, because the nearest sample was
+  taken instead of a curve through four. In a test tone the noise is 30 dB lower.
+- Fewer crackles: a piece of sound that is not complete yet is waited for instead of being filled up with silence,
+  and volumes glide instead of jumping.
+- Sound comes about a tenth of a second sooner after what caused it.
+
 0.4.7
 - Nothing to install any more: LethalAlliancePC.exe brings everything it needs. It is about 85 MB now.
 - The game's clock is exact now. It moved in jumps, so two pictures in a row could measure a frame time of 0;
