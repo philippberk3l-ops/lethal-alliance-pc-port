@@ -24,6 +24,8 @@ typedef struct {
     int env_state, env_h;
     int rate[4], mode[4], sustain_level;
     u32 noise_state;
+    int w[4], tail;            /* the four samples around the play position; samples since the data ended */
+    int nowl, nowr;            /* volume in use, on its way to lvol, rvol */
 } Voice;
 
 static Voice g_v[NV];
@@ -33,7 +35,7 @@ static const int coef[16][2] = {{0, 0}, {60, 0}, {115, -52}, {98, -55}, {122, -6
 
 static void decode_block(Voice *v)
 {
-    if (v->pos + 16 > v->size) { v->ended = 1; return; }
+    if (v->pos + 16 > v->size) { v->pos = v->size; return; }
     u8 *b = PTR(v->vag + v->pos);
     int shift = b[0] & 15, pred = (b[0] >> 4) & 15, flags = b[1];
     if (pred > 4) pred = 0;
@@ -55,32 +57,45 @@ static void decode_block(Voice *v)
         if ((flags & 2) && v->loop) v->pos = v->loop_pos;
         else v->pos = v->size;               /* finish after these samples */
     }
-    if (flags == 7) { v->ended = 1; v->dec_valid = 0; }
+    if (flags == 7) { v->pos = v->size; v->dec_valid = 0; }
 }
 
+/* The next sample of the voice's data; silence once it has ended. */
+static int raw_sample(Voice *v)
+{
+    if (v->tail) { v->tail++; return 0; }
+    if (!v->dec_valid) {
+        if (v->pos < v->size) { v->idx = 0; decode_block(v); }
+        if (!v->dec_valid) { v->tail = 1; return 0; }
+    }
+    int s = v->dec[v->idx];
+    if (++v->idx >= 28) { v->idx = 0; v->dec_valid = 0; }
+    return s;
+}
+
+static void voice_rewind(Voice *v)
+{
+    v->pos = 0; v->dec_valid = 0; v->idx = 0; v->frac = 0; v->hist1 = v->hist2 = 0; v->ended = 0;
+    v->tail = 0; v->w[0] = v->w[1] = v->w[2] = v->w[3] = 0;
+    v->nowl = v->lvol; v->nowr = v->rvol;
+}
+
+/* A curve through the four samples around the play position (Catmull-Rom). Taking the nearest sample instead
+   made every effect that is not played at its own pitch sound harsh. */
 static int next_sample(Voice *v)
 {
     if (v->noise) {
         v->noise_state = v->noise_state * 1103515245u + 12345u;
         return (s16)(v->noise_state >> 16);
     }
-    if (!v->dec_valid) {
-        decode_block(v);
-        if (!v->dec_valid) return 0;
-    }
-    int s = v->dec[v->idx];
     v->frac += (u32)v->pitch;
     while (v->frac >= 0x1000) {
         v->frac -= 0x1000;
-        if (++v->idx >= 28) {
-            v->idx = 0;
-            v->dec_valid = 0;
-            if (v->pos >= v->size) { v->ended = 1; break; }
-            decode_block(v);
-            if (!v->dec_valid) break;
-        }
+        v->w[0] = v->w[1]; v->w[1] = v->w[2]; v->w[2] = v->w[3]; v->w[3] = raw_sample(v);
     }
-    return s;
+    if (v->tail > 3) { v->ended = 1; return 0; }          /* the last sample has left the window */
+    float t = (float)v->frac / 4096.f, a = (float)v->w[0], b = (float)v->w[1], c = (float)v->w[2], d = (float)v->w[3];
+    return (int)(b + 0.5f * t * (c - a + t * (2 * a - 5 * b + 4 * c - d + t * (3 * (b - c) + d - a))));
 }
 
 static void env_step(Voice *v)
@@ -109,14 +124,16 @@ static void mix(s32 *outl, s32 *outr, int n)
     for (int vi = 0; vi < NV; vi++) {
         Voice *v = &g_v[vi];
         if (!v->on || v->paused) continue;
+        int fl = v->nowl, fr = v->nowr;                   /* a new volume is reached over one grain: a jump clicks */
         for (int i = 0; i < n; i++) {
             if (v->ended && !v->noise) { v->on = 0; v->env_state = E_OFF; v->env_h = 0; break; }
             int s = next_sample(v);
             env_step(v);
             s64 e = ((s64)s * v->env_h) >> 30;
-            outl[i] += (s32)((e * v->lvol) >> 12);
-            outr[i] += (s32)((e * v->rvol) >> 12);
+            outl[i] += (s32)((e * (fl + (v->lvol - fl) * (i + 1) / n)) >> 12);
+            outr[i] += (s32)((e * (fr + (v->rvol - fr) * (i + 1) / n)) >> 12);
         }
+        v->nowl = v->lvol; v->nowr = v->rvol;
     }
 }
 
@@ -162,15 +179,17 @@ static void core(u32 out, int with_mix, int lvol, int rvol)
     memset(l, 0, n * 4); memset(r, 0, n * 4);
     mix(l, r, n);
     s16 *o = (s16 *)PTR(out);
+    static int ml, mr;                                    /* the music's volume so far */
     for (int i = 0; i < n; i++) {
         if (with_mix) {
-            o[2 * i] = clamp16(((o[2 * i] * lvol) >> 12) + l[i]);
-            o[2 * i + 1] = clamp16(((o[2 * i + 1] * rvol) >> 12) + r[i]);
+            o[2 * i] = clamp16(((o[2 * i] * (ml + (lvol - ml) * (i + 1) / n)) >> 12) + l[i]);
+            o[2 * i + 1] = clamp16(((o[2 * i + 1] * (mr + (rvol - mr) * (i + 1) / n)) >> 12) + r[i]);
         } else {
             o[2 * i] = clamp16(l[i]);
             o[2 * i + 1] = clamp16(r[i]);
         }
     }
+    if (with_mix) { ml = lvol; mr = rvol; }
 }
 
 /* On the PSP the Media Engine does the mixing while the caller waits, so a mix takes real
@@ -187,16 +206,16 @@ u32 sas_SetVoice(CPU *c)
 {
     VOICE;
     v->vag = A(2); v->size = A(3); v->loop = (int)A(4);
-    v->pos = 0; v->loop_pos = 0; v->dec_valid = 0; v->idx = 0; v->frac = 0;
-    v->hist1 = v->hist2 = 0; v->ended = 0; v->noise = 0;
+    v->loop_pos = 0; v->noise = 0;
+    voice_rewind(v);
     return 0;
 }
 
 u32 sas_SetKeyOn(CPU *c)
 {
     VOICE;
-    v->on = 1; v->ended = 0; v->paused = 0;
-    v->pos = 0; v->dec_valid = 0; v->idx = 0; v->frac = 0; v->hist1 = v->hist2 = 0;
+    v->on = 1; v->paused = 0;
+    voice_rewind(v);
     v->env_state = E_ATTACK; v->env_h = 0;
     return 0;
 }

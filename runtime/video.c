@@ -432,10 +432,13 @@ void input_read(u32 *buttons, u8 *lx, u8 *ly, u8 *rx, u8 *ry)
 
 #define NCH 9
 #define RING (44100)
-#define ABUF 1024
-#define NBUF 8                      /* 8 x 1024 samples: about 190 ms of slack when a frame is slow */
+#define ABUF 512
+#define FADE 64
+#define NBUF 8                      /* 8 x 512 samples: about 93 ms of slack when a frame is slow */
 static s16 g_ring[NCH][RING * 2];
 static int g_rd[NCH], g_cnt[NCH];
+static int g_live[NCH], g_lastl[NCH], g_lastr[NCH], g_fade[NCH];   /* playing; its last sample; samples of fade-in left */
+u32 g_snd_gaps;                      /* times a playing channel ran dry (speed log) */
 static CRITICAL_SECTION g_alock;
 static HWAVEOUT g_wave;
 static HANDLE g_aevent, g_athread;
@@ -452,6 +455,7 @@ void audio_submit(int ch, const s16 *st, int n, int lvol, int rvol)
         g_ring[ch][2 * w + 1] = (s16)(st[2 * i + 1] * rvol / 0x8000);
         g_cnt[ch]++;
     }
+    if (n > 0 && !g_live[ch]) { g_live[ch] = 1; g_fade[ch] = FADE; }
     LeaveCriticalSection(&g_alock);
 }
 
@@ -478,10 +482,22 @@ static DWORD WINAPI audio_thread(void *arg)
         }
     }
     static int write_errors;
+    static int turn;                     /* the buffers are filled in the order they play */
     while (!g_audio_quit) {
-        for (int i = 0; i < NBUF; i++) {
-            if (g_audio_busy[i] && !(hdr[i].dwFlags & WHDR_DONE)) continue;
+        for (int k0 = 0; k0 < NBUF; k0++) {
+            int i = turn, waiting = 0;
+            if (g_audio_busy[i] && !(hdr[i].dwFlags & WHDR_DONE)) break;
             g_audio_busy[i] = 0;
+            for (int k = 0; k < NBUF; k++) waiting += g_audio_busy[k] && !(hdr[k].dwFlags & WHDR_DONE);
+            if (waiting > 2) {
+                /* Sound is still queued in Windows: rather wait for a full buffer than fill one up with silence. */
+                int part = 0;
+                EnterCriticalSection(&g_alock);
+                for (int ch = 0; ch < NCH; ch++) part |= g_live[ch] && g_cnt[ch] < ABUF;
+                LeaveCriticalSection(&g_alock);
+                if (part) break;
+            }
+            turn = (turn + 1) % NBUF;
             static int mix[ABUF * 2];
             memset(mix, 0, sizeof mix);
             EnterCriticalSection(&g_alock);
@@ -489,8 +505,17 @@ static DWORD WINAPI audio_thread(void *arg)
                 int n = g_cnt[ch] < ABUF ? g_cnt[ch] : ABUF;
                 for (int k = 0; k < n; k++) {
                     int r = (g_rd[ch] + k) % RING;
-                    mix[2 * k] += g_ring[ch][2 * r];
-                    mix[2 * k + 1] += g_ring[ch][2 * r + 1];
+                    int sl = g_ring[ch][2 * r], sr = g_ring[ch][2 * r + 1];
+                    if (g_fade[ch]) { g_fade[ch]--; sl = sl * (FADE - g_fade[ch]) / FADE; sr = sr * (FADE - g_fade[ch]) / FADE; }
+                    mix[2 * k] += g_lastl[ch] = sl;
+                    mix[2 * k + 1] += g_lastr[ch] = sr;
+                }
+                if (n < ABUF && g_live[ch]) {              /* dry: the last sample fades out, the next sound fades in */
+                    for (int k = n; k < ABUF && k < n + FADE; k++) {
+                        mix[2 * k] += g_lastl[ch] * (n + FADE - k) / FADE;
+                        mix[2 * k + 1] += g_lastr[ch] * (n + FADE - k) / FADE;
+                    }
+                    g_live[ch] = 0; g_snd_gaps++;
                 }
                 g_rd[ch] = (g_rd[ch] + n) % RING;
                 g_cnt[ch] -= n;
@@ -505,7 +530,7 @@ static DWORD WINAPI audio_thread(void *arg)
             if (r == MMSYSERR_NOERROR) g_audio_busy[i] = 1;
             else if (write_errors++ < 5) rt_log("audio: waveOutWrite failed (%u)", (unsigned)r);
         }
-        WaitForSingleObject(g_aevent, 20);
+        WaitForSingleObject(g_aevent, 3);
     }
     return 0;
 }

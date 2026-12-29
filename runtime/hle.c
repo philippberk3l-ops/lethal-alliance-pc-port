@@ -517,8 +517,8 @@ static void audio_out(int ch, int lvol, int rvol, u32 buf, int block)
         for (int i = 0; i < m; i += 7) { int v = q[i] < 0 ? -q[i] : q[i]; if (v > g_snd_peak) g_snd_peak = v; }
         g_snd_blocks++; }
     /* Like the PSP, a channel holds one buffer while another plays: wait for room. */
-    /* Let the game run up to 4 blocks ahead, so a slow frame does not leave the device empty. */
-    while (block && audio_queued(ch) >= 4 * n) thread_wait(W_DELAY, 0, 1000, 0);
+    /* Let the game run up to 2 blocks ahead, so a slow frame does not leave the device empty. */
+    while (block && audio_queued(ch) >= 2 * n) thread_wait(W_DELAY, 0, 1000, 0);
     static s16 tmp[2 * 4096];
     if (n > 4096) n = 4096;
     if (a->mono) {

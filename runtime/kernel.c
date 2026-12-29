@@ -89,7 +89,7 @@ static void perf_report(void)
     { extern u64 g_perf_down_us, g_perf_downs, g_perf_newrt_us, g_perf_newrts, g_perf_submit_us, g_range_culled;
       rt_log("GE time: submit %.0f ms/s, read back %.0f ms/s (%.0f/s), new targets %.0f ms/s (%.0f/s), %.0f triangles/s outside the PSP drawing range skipped", g_perf_submit_us / 1000.0 / sec, g_perf_down_us / 1000.0 / sec, g_perf_downs / sec, g_perf_newrt_us / 1000.0 / sec, g_perf_newrts / sec, g_range_culled / sec);
       g_perf_down_us = g_perf_downs = g_perf_newrt_us = g_perf_newrts = g_perf_submit_us = g_range_culled = 0; }
-    { extern u64 g_snd_blocks; extern int g_snd_peak; rt_log("sound: %.0f blocks/s, loudest %d", g_snd_blocks / sec, g_snd_peak); g_snd_blocks = 0; g_snd_peak = 0; }
+    { extern u64 g_snd_blocks; extern int g_snd_peak; extern u32 g_snd_gaps; rt_log("sound: %.0f blocks/s, loudest %d, %u gaps", g_snd_blocks / sec, g_snd_peak, g_snd_gaps); g_snd_blocks = 0; g_snd_peak = 0; g_snd_gaps = 0; }
     rt_log("perf: %.0f vblank/s (%.0f caught up), %.0f game frames/s | per second: GE %.0f ms (VRAM checks %.0f), present %.0f ms, sas %.0f ms, idle %.0f ms, game code+rest %.0f ms",
            (vblanks - vb0) / sec, g_vb_early / sec, g_perf_flips / sec, g_perf_ge / sec / 1000, g_perf_check / sec / 1000,
            g_perf_present / sec / 1000, g_perf_sas / sec / 1000, g_perf_idle / sec / 1000, other / sec / 1000);
