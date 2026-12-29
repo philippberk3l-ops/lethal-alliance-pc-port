@@ -153,6 +153,8 @@ u32 sas_Init(CPU *c)
     return 0;
 }
 
+/* with_mix: the buffer already holds the game's music. The two volumes are the music's (the game fades it with them);
+   the voices, the sound effects, have their own. The other way round the music covered every effect. */
 static void core(u32 out, int with_mix, int lvol, int rvol)
 {
     static s32 l[4096], r[4096];
@@ -162,8 +164,8 @@ static void core(u32 out, int with_mix, int lvol, int rvol)
     s16 *o = (s16 *)PTR(out);
     for (int i = 0; i < n; i++) {
         if (with_mix) {
-            o[2 * i] = clamp16(o[2 * i] + ((l[i] * lvol) >> 12));
-            o[2 * i + 1] = clamp16(o[2 * i + 1] + ((r[i] * rvol) >> 12));
+            o[2 * i] = clamp16(((o[2 * i] * lvol) >> 12) + l[i]);
+            o[2 * i + 1] = clamp16(((o[2 * i + 1] * rvol) >> 12) + r[i]);
         } else {
             o[2 * i] = clamp16(l[i]);
             o[2 * i + 1] = clamp16(r[i]);
